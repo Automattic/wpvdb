@@ -1,4 +1,15 @@
 jQuery(document).ready(function($) {
+    // Escape server-supplied text (provider errors, post titles) before it is
+    // concatenated into HTML strings passed to .html().
+    function escapeHtml(value) {
+        return String(value === undefined || value === null ? '' : value)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#039;');
+    }
+
     // Debug helper function to check if wpvdb is properly defined
     function debugWpvdbObject() {
         console.log('%c WPVDB DEBUG: Checking wpvdb object on page load', 'background: #673AB7; color: white; font-size: 14px; padding: 5px;');
@@ -386,10 +397,10 @@ jQuery(document).ready(function($) {
                         
                         // Display embedding info
                         var html = '<div class="wpvdb-embedding-details">';
-                        html += '<p><strong>Provider:</strong> ' + response.data.provider + '</p>';
-                        html += '<p><strong>Model:</strong> ' + response.data.model + '</p>';
-                        html += '<p><strong>Dimensions:</strong> ' + response.data.dimensions + '</p>';
-                        html += '<p><strong>Time:</strong> ' + response.data.time + ' seconds</p>';
+                        html += '<p><strong>Provider:</strong> ' + escapeHtml(response.data.provider) + '</p>';
+                        html += '<p><strong>Model:</strong> ' + escapeHtml(response.data.model) + '</p>';
+                        html += '<p><strong>Dimensions:</strong> ' + escapeHtml(response.data.dimensions) + '</p>';
+                        html += '<p><strong>Time:</strong> ' + escapeHtml(response.data.time) + ' seconds</p>';
                         
                         // Show a sample of the embedding vector
                         if (response.data.embedding && response.data.embedding.length > 0) {
@@ -402,7 +413,7 @@ jQuery(document).ready(function($) {
                         html += '</div>';
                         $('.wpvdb-embedding-info').html(html);
                     } else {
-                        $('.wpvdb-status-message').html('<div class="notice notice-error"><p>Error: ' + (response.data ? response.data.message : 'Unknown error') + '</p></div>');
+                        $('.wpvdb-status-message').html('<div class="notice notice-error"><p>Error: ' + escapeHtml(response.data ? response.data.message : 'Unknown error') + '</p></div>');
                     }
                 },
                 error: function() {
@@ -701,7 +712,7 @@ jQuery(document).ready(function($) {
                     if (response.success) {
                         $('.wpvdb-full-content').text(response.data.content);
                     } else {
-                        $('.wpvdb-full-content').html('<div class="notice notice-error"><p>' + response.data.message + '</p></div>');
+                        $('.wpvdb-full-content').html('<div class="notice notice-error"><p>' + escapeHtml(response.data ? response.data.message : '') + '</p></div>');
                     }
                 },
                 error: function() {
@@ -803,7 +814,7 @@ jQuery(document).ready(function($) {
                         // We have posts, start the embedding process
                         processPosts(response.data.posts, provider, model);
                     } else {
-                        $('.wpvdb-status-message').html('Error: ' + (response.data ? response.data.message : 'Unknown error'));
+                        $('.wpvdb-status-message').text('Error: ' + (response.data ? response.data.message : 'Unknown error'));
                         $('#wpvdb-bulk-embed-form').find('input, select, button').prop('disabled', false);
                     }
                 },
@@ -842,7 +853,7 @@ jQuery(document).ready(function($) {
                 }
                 
                 var post = posts[processed];
-                $('.wpvdb-status-message').html('Processing ' + (processed + 1) + ' of ' + total + ': "' + post.title + '" (ID: ' + post.id + ')');
+                $('.wpvdb-status-message').text('Processing ' + (processed + 1) + ' of ' + total + ': "' + post.title + '" (ID: ' + post.id + ')');
                 
                 $.ajax({
                     url: wpvdb.ajaxUrl,
