@@ -534,15 +534,14 @@ class Search {
 			}
 		}
 
-		if ( ! empty( $filters['tax_query'] ) && class_exists( '\WP_Tax_Query' ) ) {
-			// Run the taxonomy filter as a semi-join on the post ID, so its cost
-			// follows matching posts rather than chunk rows.
-			$tax_query = new \WP_Tax_Query( $filters['tax_query'] );
-			$tax_sql   = $tax_query->get_sql( $wpdb->posts, 'ID' );
-			$fragment  = self::sql_fragment( $tax_sql['where'] );
+		if ( ! empty( $filters['tax_query'] ) ) {
+			// One correlated count per clause. Clauses are never joined to each
+			// other or onto the embeddings table, so the cost grows with the
+			// number of clauses instead of multiplying across them.
+			$fragment = self::tax_filter_sql( $filters['tax_query'] );
 
 			if ( '' !== $fragment ) {
-				$clauses['where'][] = "e.doc_id IN ( SELECT {$wpdb->posts}.ID FROM {$wpdb->posts} " . self::sql_fragment( $tax_sql['join'] ) . " WHERE {$fragment} )";
+				$clauses['where'][] = $fragment;
 			}
 		}
 
@@ -550,17 +549,33 @@ class Search {
 	}
 
 	/**
+	 * Operators accepted in taxonomy filter clauses.
+	 */
+	const TAX_OPERATORS = array( 'IN', 'NOT IN', 'AND', 'EXISTS', 'NOT EXISTS' );
+
+	/**
+	 * Keys that mark an array as a taxonomy clause rather than a group of clauses.
+	 */
+	const TAX_CLAUSE_KEYS = array( 'taxonomy', 'terms', 'field', 'operator', 'include_children' );
+
+	/**
+	 * Keys accepted in a date filter clause.
+	 */
+	const DATE_CLAUSE_KEYS = array( 'after', 'before', 'year', 'month', 'monthnum', 'week', 'w', 'day', 'dayofyear', 'dayofweek', 'dayofweek_iso', 'hour', 'minute', 'second', 'compare', 'inclusive' );
+
+	/**
 	 * Validate filters that come from an untrusted caller, such as a REST request.
 	 *
 	 * Filters become SQL, so request input is held to a fixed schema with small
 	 * limits before any query runs: known keys only, bounded lists, a bounded
-	 * number and nesting of taxonomy and date clauses, a fixed set of keys per
-	 * clause (no caller-chosen `column`), and only taxonomies that are publicly
-	 * viewable. Limits can be changed with the `wpvdb_search_filter_limits`
-	 * filter.
+	 * number and nesting of taxonomy and date clauses, a fixed set of keys and
+	 * value types per clause, and only taxonomies that are publicly viewable.
+	 * The returned filters are rebuilt from the accepted keys and values, so
+	 * what gets compiled to SQL is exactly what was validated. Limits can be
+	 * changed with the `wpvdb_search_filter_limits` filter.
 	 *
 	 * @param mixed $filters Raw filters from the request.
-	 * @return array|\WP_Error The filters when valid, or a 400 error.
+	 * @return array|\WP_Error Clean filters, or a 400 error.
 	 */
 	public static function validate_request_filters( $filters ) {
 		if ( empty( $filters ) ) {
@@ -574,19 +589,21 @@ class Search {
 		$limits = wp_parse_args(
 			(array) apply_filters( 'wpvdb_search_filter_limits', array() ),
 			array(
-				'max_list_items'   => 100,
-				'max_tax_clauses'  => 5,
-				'max_tax_terms'    => 20,
-				'max_date_clauses' => 4,
-				'max_depth'        => 2,
+				'max_list_items'         => 100,
+				'max_tax_clauses'        => 5,
+				'max_tax_terms'          => 20,
+				'max_tax_resolved_terms' => 500,
+				'max_date_clauses'       => 4,
+				'max_depth'              => 2,
 			)
 		);
 
 		$list_keys = array( 'post_type', 'post_status', 'doc_type', 'author', 'author__in', 'author__not_in', 'post__in', 'post__not_in' );
+		$clean     = array();
 
 		foreach ( $filters as $key => $value ) {
 			if ( in_array( $key, $list_keys, true ) ) {
-				$values = is_array( $value ) ? $value : array( $value );
+				$values = is_array( $value ) ? array_values( $value ) : array( $value );
 
 				if ( count( $values ) > (int) $limits['max_list_items'] ) {
 					/* translators: 1: filter name, 2: maximum number of values. */
@@ -599,23 +616,26 @@ class Search {
 						return self::invalid_filters( sprintf( __( 'The %s filter accepts only scalar values.', 'wpvdb' ), $key ) );
 					}
 				}
+
+				$clean[ $key ] = $values;
 				continue;
 			}
 
 			if ( 'tax_query' === $key || 'date_query' === $key ) {
-				if ( ! is_array( $value ) ) {
-					/* translators: %s: filter name. */
-					return self::invalid_filters( sprintf( __( 'The %s filter must be an array.', 'wpvdb' ), $key ) );
+				if ( array() === $value ) {
+					continue;
 				}
 
 				$clause_count = 0;
-				$error        = 'tax_query' === $key
-					? self::validate_tax_node( $value, 1, $clause_count, $limits )
-					: self::validate_date_node( $value, 1, $clause_count, $limits );
+				$node         = 'tax_query' === $key
+					? self::clean_tax_group( $value, 1, $clause_count, $limits )
+					: self::clean_date_node( $value, 1, $clause_count, $limits );
 
-				if ( is_wp_error( $error ) ) {
-					return $error;
+				if ( is_wp_error( $node ) ) {
+					return $node;
 				}
+
+				$clean[ $key ] = $node;
 				continue;
 			}
 
@@ -623,91 +643,174 @@ class Search {
 			return self::invalid_filters( sprintf( __( 'Unknown filter: %s.', 'wpvdb' ), sanitize_key( (string) $key ) ) );
 		}
 
-		return $filters;
+		return $clean;
 	}
 
 	/**
-	 * Validate one level of a tax_query (a clause or a group of clauses).
+	 * Validate and rebuild a group of taxonomy clauses.
 	 *
-	 * @param array $node         Clause or group.
-	 * @param int   $depth        Nesting depth of this node, 1 for the top level.
+	 * A group is a list of clauses and nested groups plus an optional
+	 * `relation`. Anything else, including clause keys on the group itself, is
+	 * rejected, so a payload can't be read as one thing here and another when
+	 * it is compiled.
+	 *
+	 * @param mixed $group        Raw group.
+	 * @param int   $depth        Nesting depth of this group, 1 for the top level.
 	 * @param int   $clause_count Running count of clauses, updated in place.
 	 * @param array $limits       Limits from validate_request_filters().
-	 * @return true|\WP_Error
+	 * @return array|\WP_Error Clean group.
 	 */
-	private static function validate_tax_node( array $node, $depth, &$clause_count, array $limits ) {
-		if ( array_key_exists( 'taxonomy', $node ) ) {
-			++$clause_count;
+	private static function clean_tax_group( $group, $depth, &$clause_count, array $limits ) {
+		if ( ! is_array( $group ) ) {
+			return self::invalid_filters( __( 'tax_query must be a list of clauses.', 'wpvdb' ) );
+		}
 
-			if ( $clause_count > (int) $limits['max_tax_clauses'] ) {
-				/* translators: %d: maximum number of clauses. */
-				return self::invalid_filters( sprintf( __( 'tax_query accepts at most %d clauses.', 'wpvdb' ), (int) $limits['max_tax_clauses'] ) );
+		if ( $depth > (int) $limits['max_depth'] ) {
+			/* translators: %d: maximum nesting depth. */
+			return self::invalid_filters( sprintf( __( 'tax_query accepts at most %d levels of nesting.', 'wpvdb' ), (int) $limits['max_depth'] ) );
+		}
+
+		$clean    = array();
+		$children = 0;
+
+		foreach ( $group as $key => $child ) {
+			if ( 'relation' === $key ) {
+				if ( ! is_string( $child ) || ! in_array( strtoupper( $child ), array( 'AND', 'OR' ), true ) ) {
+					return self::invalid_filters( __( 'tax_query relation must be AND or OR.', 'wpvdb' ) );
+				}
+
+				$clean['relation'] = strtoupper( $child );
+				continue;
 			}
 
-			$allowed_keys = array( 'taxonomy', 'terms', 'field', 'operator', 'include_children' );
-			if ( array_diff( array_keys( $node ), $allowed_keys ) ) {
-				return self::invalid_filters( __( 'tax_query clauses accept only taxonomy, terms, field, operator and include_children.', 'wpvdb' ) );
+			if ( ! is_int( $key ) || ! is_array( $child ) ) {
+				return self::invalid_filters( __( 'tax_query must be a list of clauses.', 'wpvdb' ) );
 			}
 
-			$taxonomy = is_string( $node['taxonomy'] ) ? $node['taxonomy'] : '';
-			$viewable = '' !== $taxonomy && taxonomy_exists( $taxonomy ) && is_taxonomy_viewable( $taxonomy );
+			$node = array_key_exists( 'taxonomy', $child )
+				? self::clean_tax_clause( $child, $clause_count, $limits )
+				: self::clean_tax_group( $child, $depth + 1, $clause_count, $limits );
 
-			/**
-			 * Filters whether a taxonomy may be used in search filters from a request.
-			 *
-			 * @param bool   $viewable Whether the taxonomy exists and is publicly viewable.
-			 * @param string $taxonomy Taxonomy name.
-			 */
-			if ( ! apply_filters( 'wpvdb_search_filter_taxonomy_allowed', $viewable, $taxonomy ) ) {
-				return self::invalid_filters( __( 'tax_query uses a taxonomy that is not available.', 'wpvdb' ) );
+			if ( is_wp_error( $node ) ) {
+				return $node;
 			}
 
-			// Core splits a string of IDs on commas and spaces, so count it the same way.
-			$terms = array();
-			if ( isset( $node['terms'] ) ) {
-				$terms = is_array( $node['terms'] ) ? $node['terms'] : preg_split( '/[\s,]+/', (string) $node['terms'], -1, PREG_SPLIT_NO_EMPTY );
+			$clean[] = $node;
+			++$children;
+		}
+
+		if ( 0 === $children ) {
+			return self::invalid_filters( __( 'tax_query groups must contain at least one clause.', 'wpvdb' ) );
+		}
+
+		return $clean;
+	}
+
+	/**
+	 * Validate and rebuild one taxonomy clause.
+	 *
+	 * @param array $clause       Raw clause.
+	 * @param int   $clause_count Running count of clauses, updated in place.
+	 * @param array $limits       Limits from validate_request_filters().
+	 * @return array|\WP_Error Clean clause with every key set.
+	 */
+	private static function clean_tax_clause( array $clause, &$clause_count, array $limits ) {
+		++$clause_count;
+
+		if ( $clause_count > (int) $limits['max_tax_clauses'] ) {
+			/* translators: %d: maximum number of clauses. */
+			return self::invalid_filters( sprintf( __( 'tax_query accepts at most %d clauses.', 'wpvdb' ), (int) $limits['max_tax_clauses'] ) );
+		}
+
+		if ( array_diff( array_keys( $clause ), self::TAX_CLAUSE_KEYS ) ) {
+			return self::invalid_filters( __( 'tax_query clauses accept only taxonomy, terms, field, operator and include_children.', 'wpvdb' ) );
+		}
+
+		$taxonomy = is_string( $clause['taxonomy'] ) ? $clause['taxonomy'] : '';
+		$viewable = '' !== $taxonomy && taxonomy_exists( $taxonomy ) && is_taxonomy_viewable( $taxonomy );
+
+		/**
+		 * Filters whether a taxonomy may be used in search filters from a request.
+		 *
+		 * @param bool   $viewable Whether the taxonomy exists and is publicly viewable.
+		 * @param string $taxonomy Taxonomy name.
+		 */
+		if ( ! apply_filters( 'wpvdb_search_filter_taxonomy_allowed', $viewable, $taxonomy ) ) {
+			return self::invalid_filters( __( 'tax_query uses a taxonomy that is not available.', 'wpvdb' ) );
+		}
+
+		$operator = isset( $clause['operator'] ) ? $clause['operator'] : 'IN';
+		if ( ! is_string( $operator ) || ! in_array( strtoupper( $operator ), self::TAX_OPERATORS, true ) ) {
+			return self::invalid_filters( __( 'tax_query operator must be IN, NOT IN, AND, EXISTS or NOT EXISTS.', 'wpvdb' ) );
+		}
+
+		// term_taxonomy_id is not accepted: those IDs are used without checking
+		// which taxonomy they belong to.
+		$field = isset( $clause['field'] ) ? $clause['field'] : 'term_id';
+		if ( ! in_array( $field, array( 'term_id', 'name', 'slug' ), true ) ) {
+			return self::invalid_filters( __( 'tax_query field must be term_id, name or slug.', 'wpvdb' ) );
+		}
+
+		$terms = array();
+		if ( isset( $clause['terms'] ) ) {
+			$terms = is_array( $clause['terms'] ) ? $clause['terms'] : array( $clause['terms'] );
+
+			foreach ( $terms as $key => $term ) {
+				if ( ! is_int( $key ) || ! is_scalar( $term ) ) {
+					return self::invalid_filters( __( 'tax_query terms must be a scalar or a list of scalars.', 'wpvdb' ) );
+				}
 			}
+
 			if ( count( $terms ) > (int) $limits['max_tax_terms'] ) {
 				/* translators: %d: maximum number of terms. */
 				return self::invalid_filters( sprintf( __( 'tax_query clauses accept at most %d terms.', 'wpvdb' ), (int) $limits['max_tax_terms'] ) );
 			}
-
-			foreach ( $terms as $term ) {
-				if ( ! is_scalar( $term ) ) {
-					return self::invalid_filters( __( 'tax_query terms must be scalar values.', 'wpvdb' ) );
-				}
-			}
-
-			// term_taxonomy_id is not accepted: core uses those IDs without
-			// checking which taxonomy they belong to, which would get around the
-			// viewable-taxonomy check above.
-			if ( isset( $node['field'] ) && ! in_array( $node['field'], array( 'term_id', 'name', 'slug' ), true ) ) {
-				return self::invalid_filters( __( 'tax_query field must be term_id, name or slug.', 'wpvdb' ) );
-			}
-
-			if ( isset( $node['operator'] ) && ! in_array( strtoupper( (string) $node['operator'] ), array( 'IN', 'NOT IN', 'AND', 'EXISTS', 'NOT EXISTS' ), true ) ) {
-				return self::invalid_filters( __( 'tax_query operator must be IN, NOT IN, AND, EXISTS or NOT EXISTS.', 'wpvdb' ) );
-			}
-
-			return true;
 		}
 
-		return self::validate_group( $node, $depth, $clause_count, $limits, 'validate_tax_node', 'tax_query' );
+		$include_children = true;
+		if ( array_key_exists( 'include_children', $clause ) ) {
+			if ( ! is_scalar( $clause['include_children'] ) ) {
+				return self::invalid_filters( __( 'tax_query include_children must be true or false.', 'wpvdb' ) );
+			}
+
+			$include_children = ! in_array( $clause['include_children'], array( false, 0, '0', '', 'false' ), true );
+		}
+
+		$clean = array(
+			'taxonomy'         => $taxonomy,
+			'field'            => $field,
+			'terms'            => array_values( $terms ),
+			'operator'         => strtoupper( $operator ),
+			'include_children' => $include_children,
+		);
+
+		// Child terms are added when the clause is compiled, so bound the expanded list too.
+		if ( $include_children && ! empty( $terms ) && is_taxonomy_hierarchical( $taxonomy ) ) {
+			$resolved = self::resolve_tax_term_ids( $clean );
+
+			if ( is_array( $resolved ) && count( $resolved ) > (int) $limits['max_tax_resolved_terms'] ) {
+				return self::invalid_filters( __( 'tax_query matches too many terms. Use fewer terms or set include_children to false.', 'wpvdb' ) );
+			}
+		}
+
+		return $clean;
 	}
 
 	/**
-	 * Validate one level of a date_query (a clause or a group of clauses).
+	 * Validate and rebuild one level of a date_query (a clause or a group of clauses).
 	 *
-	 * @param array $node         Clause or group.
+	 * @param mixed $node         Clause or group.
 	 * @param int   $depth        Nesting depth of this node, 1 for the top level.
 	 * @param int   $clause_count Running count of clauses, updated in place.
 	 * @param array $limits       Limits from validate_request_filters().
-	 * @return true|\WP_Error
+	 * @return array|\WP_Error Clean node.
 	 */
-	private static function validate_date_node( array $node, $depth, &$clause_count, array $limits ) {
-		$clause_keys = array( 'after', 'before', 'year', 'month', 'monthnum', 'week', 'w', 'day', 'dayofyear', 'dayofweek', 'dayofweek_iso', 'hour', 'minute', 'second', 'compare', 'inclusive' );
+	private static function clean_date_node( $node, $depth, &$clause_count, array $limits ) {
+		if ( ! is_array( $node ) ) {
+			return self::invalid_filters( __( 'date_query must be a list of clauses.', 'wpvdb' ) );
+		}
 
-		if ( array_intersect( array_keys( $node ), array_merge( $clause_keys, array( 'column' ) ) ) ) {
+		if ( array_intersect( array_keys( $node ), array_merge( self::DATE_CLAUSE_KEYS, array( 'column' ) ) ) ) {
 			++$clause_count;
 
 			if ( $clause_count > (int) $limits['max_date_clauses'] ) {
@@ -715,63 +818,67 @@ class Search {
 				return self::invalid_filters( sprintf( __( 'date_query accepts at most %d clauses.', 'wpvdb' ), (int) $limits['max_date_clauses'] ) );
 			}
 
-			if ( array_diff( array_keys( $node ), $clause_keys ) ) {
+			if ( array_diff( array_keys( $node ), self::DATE_CLAUSE_KEYS ) ) {
 				return self::invalid_filters( __( 'date_query clauses accept only date parts, after, before, compare and inclusive.', 'wpvdb' ) );
 			}
 
-			foreach ( $node as $part => $value ) {
-				$is_bound = in_array( $part, array( 'after', 'before' ), true );
-				$valid    = is_scalar( $value ) || ( $is_bound && is_array( $value ) && count( $value ) <= 6 && count( array_filter( $value, 'is_scalar' ) ) === count( $value ) );
+			$clean = array();
 
-				if ( ! $valid ) {
+			foreach ( $node as $part => $value ) {
+				if ( is_scalar( $value ) ) {
+					$clean[ $part ] = $value;
+					continue;
+				}
+
+				$is_bound = in_array( $part, array( 'after', 'before' ), true ) && is_array( $value );
+				$parts    = $is_bound ? array_intersect_key( $value, array_flip( array( 'year', 'month', 'day', 'hour', 'minute', 'second' ) ) ) : array();
+
+				if ( ! $is_bound || count( $parts ) !== count( $value ) || count( array_filter( $parts, 'is_scalar' ) ) !== count( $parts ) ) {
 					return self::invalid_filters( __( 'date_query values must be scalars, or date parts for after and before.', 'wpvdb' ) );
 				}
+
+				$clean[ $part ] = $parts;
 			}
 
-			return true;
+			return $clean;
 		}
 
-		return self::validate_group( $node, $depth, $clause_count, $limits, 'validate_date_node', 'date_query' );
-	}
-
-	/**
-	 * Validate a group of clauses: a relation plus numerically indexed children.
-	 *
-	 * @param array  $node         Group.
-	 * @param int    $depth        Nesting depth of this group.
-	 * @param int    $clause_count Running count of clauses, updated in place.
-	 * @param array  $limits       Limits from validate_request_filters().
-	 * @param string $validator    Method that validates each child.
-	 * @param string $name         Filter name for messages.
-	 * @return true|\WP_Error
-	 */
-	private static function validate_group( array $node, $depth, &$clause_count, array $limits, $validator, $name ) {
 		if ( $depth > (int) $limits['max_depth'] ) {
-			/* translators: 1: filter name, 2: maximum nesting depth. */
-			return self::invalid_filters( sprintf( __( '%1$s accepts at most %2$d levels of nesting.', 'wpvdb' ), $name, (int) $limits['max_depth'] ) );
+			/* translators: %d: maximum nesting depth. */
+			return self::invalid_filters( sprintf( __( 'date_query accepts at most %d levels of nesting.', 'wpvdb' ), (int) $limits['max_depth'] ) );
 		}
+
+		$clean    = array();
+		$children = 0;
 
 		foreach ( $node as $key => $child ) {
 			if ( 'relation' === $key ) {
-				if ( ! in_array( strtoupper( (string) $child ), array( 'AND', 'OR' ), true ) ) {
-					/* translators: %s: filter name. */
-					return self::invalid_filters( sprintf( __( '%s relation must be AND or OR.', 'wpvdb' ), $name ) );
+				if ( ! is_string( $child ) || ! in_array( strtoupper( $child ), array( 'AND', 'OR' ), true ) ) {
+					return self::invalid_filters( __( 'date_query relation must be AND or OR.', 'wpvdb' ) );
 				}
+
+				$clean['relation'] = strtoupper( $child );
 				continue;
 			}
 
 			if ( ! is_int( $key ) || ! is_array( $child ) ) {
-				/* translators: %s: filter name. */
-				return self::invalid_filters( sprintf( __( '%s must be a list of clauses.', 'wpvdb' ), $name ) );
+				return self::invalid_filters( __( 'date_query must be a list of clauses.', 'wpvdb' ) );
 			}
 
-			$result = self::$validator( $child, $depth + 1, $clause_count, $limits );
-			if ( is_wp_error( $result ) ) {
-				return $result;
+			$child_node = self::clean_date_node( $child, $depth + 1, $clause_count, $limits );
+			if ( is_wp_error( $child_node ) ) {
+				return $child_node;
 			}
+
+			$clean[] = $child_node;
+			++$children;
 		}
 
-		return true;
+		if ( 0 === $children ) {
+			return self::invalid_filters( __( 'date_query groups must contain at least one clause.', 'wpvdb' ) );
+		}
+
+		return $clean;
 	}
 
 	/**
@@ -782,6 +889,178 @@ class Search {
 	 */
 	private static function invalid_filters( $message ) {
 		return new \WP_Error( 'wpvdb_invalid_filters', $message, array( 'status' => 400 ) );
+	}
+
+	/**
+	 * Compile a taxonomy filter into a WHERE fragment on the embeddings alias `e`.
+	 *
+	 * Core's WP_Tax_Query joins term_relationships once per clause, which
+	 * multiplies rows across AND-ed clauses even inside a subquery. Each clause
+	 * is compiled here to its own correlated count on `e.doc_id` instead.
+	 *
+	 * @param array $tax_query Group of clauses, or a single clause.
+	 * @return string SQL fragment safe to pass through prepare(), or '' when nothing applies.
+	 */
+	private static function tax_filter_sql( array $tax_query ) {
+		if ( self::is_tax_clause( $tax_query ) ) {
+			$tax_query = array( $tax_query );
+		}
+
+		return self::tax_group_sql( $tax_query, 1 );
+	}
+
+	/**
+	 * Whether an array is a taxonomy clause rather than a group of clauses.
+	 *
+	 * @param mixed $node Candidate node.
+	 * @return bool
+	 */
+	private static function is_tax_clause( $node ) {
+		return is_array( $node ) && (bool) array_intersect_key( $node, array_flip( self::TAX_CLAUSE_KEYS ) );
+	}
+
+	/**
+	 * Compile a group of taxonomy clauses.
+	 *
+	 * @param array $group Group of clauses and nested groups.
+	 * @param int   $depth Nesting depth, to stop runaway recursion from code callers.
+	 * @return string
+	 */
+	private static function tax_group_sql( array $group, $depth ) {
+		if ( $depth > 10 ) {
+			return '';
+		}
+
+		$relation = ( isset( $group['relation'] ) && is_string( $group['relation'] ) && 'OR' === strtoupper( $group['relation'] ) ) ? 'OR' : 'AND';
+		$parts    = array();
+
+		foreach ( $group as $key => $child ) {
+			if ( 'relation' === $key || ! is_array( $child ) ) {
+				continue;
+			}
+
+			$sql = self::is_tax_clause( $child ) ? self::tax_clause_sql( $child ) : self::tax_group_sql( $child, $depth + 1 );
+
+			if ( '' !== $sql ) {
+				$parts[] = $sql;
+			}
+		}
+
+		return empty( $parts ) ? '' : '( ' . implode( " {$relation} ", $parts ) . ' )';
+	}
+
+	/**
+	 * Compile one taxonomy clause to a correlated count on `e.doc_id`.
+	 *
+	 * Mirrors the outcomes of WP_Tax_Query: an unknown taxonomy or missing
+	 * terms for IN match nothing, and NOT IN or AND without terms add no
+	 * condition.
+	 *
+	 * @param array $clause Taxonomy clause.
+	 * @return string
+	 */
+	private static function tax_clause_sql( array $clause ) {
+		global $wpdb;
+
+		$operator = isset( $clause['operator'] ) && is_string( $clause['operator'] ) ? strtoupper( $clause['operator'] ) : 'IN';
+		$operator = in_array( $operator, self::TAX_OPERATORS, true ) ? $operator : 'IN';
+		$taxonomy = isset( $clause['taxonomy'] ) && is_string( $clause['taxonomy'] ) ? $clause['taxonomy'] : '';
+
+		if ( 'EXISTS' === $operator || 'NOT EXISTS' === $operator ) {
+			if ( '' === $taxonomy || ! taxonomy_exists( $taxonomy ) ) {
+				return '0 = 1';
+			}
+
+			$count = $wpdb->prepare(
+				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names cannot be placeholders.
+				"( SELECT COUNT(1) FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = %s AND tr.object_id = e.doc_id )",
+				$taxonomy
+			);
+
+			return self::sql_fragment( $count ) . ( 'EXISTS' === $operator ? ' > 0' : ' = 0' );
+		}
+
+		$term_ids = self::resolve_tax_term_ids( $clause );
+
+		if ( is_wp_error( $term_ids ) ) {
+			return '0 = 1';
+		}
+
+		if ( empty( $term_ids ) ) {
+			return 'IN' === $operator ? '0 = 1' : '';
+		}
+
+		$count = "( SELECT COUNT(1) FROM {$wpdb->term_relationships} WHERE object_id = e.doc_id AND term_taxonomy_id IN (" . implode( ',', $term_ids ) . ') )';
+
+		if ( 'NOT IN' === $operator ) {
+			return $count . ' = 0';
+		}
+
+		if ( 'AND' === $operator ) {
+			return $count . ' = ' . count( $term_ids );
+		}
+
+		return $count . ' > 0';
+	}
+
+	/**
+	 * Resolve a taxonomy clause to term_taxonomy_ids, including child terms.
+	 *
+	 * Follows WP_Tax_Query: terms are looked up within the clause's taxonomy,
+	 * and hierarchical taxonomies include descendants unless the clause says
+	 * otherwise.
+	 *
+	 * @param array $clause Taxonomy clause.
+	 * @return int[]|\WP_Error Term taxonomy IDs, or an error when the clause can't match anything.
+	 */
+	private static function resolve_tax_term_ids( array $clause ) {
+		$taxonomy = isset( $clause['taxonomy'] ) && is_string( $clause['taxonomy'] ) ? $clause['taxonomy'] : '';
+
+		if ( '' === $taxonomy || ! taxonomy_exists( $taxonomy ) || ! class_exists( '\WP_Tax_Query' ) ) {
+			return new \WP_Error( 'invalid_taxonomy', 'Invalid taxonomy.' );
+		}
+
+		$field    = isset( $clause['field'] ) && in_array( $clause['field'], array( 'term_id', 'name', 'slug', 'term_taxonomy_id' ), true ) ? $clause['field'] : 'term_id';
+		$operator = isset( $clause['operator'] ) && is_string( $clause['operator'] ) ? strtoupper( $clause['operator'] ) : 'IN';
+		$terms    = array_filter( isset( $clause['terms'] ) ? (array) $clause['terms'] : array(), 'is_scalar' );
+		$terms    = ( 'slug' === $field || 'name' === $field ) ? array_values( array_unique( array_map( 'strval', $terms ) ) ) : wp_parse_id_list( $terms );
+
+		if ( empty( $terms ) ) {
+			return array();
+		}
+
+		$query = array(
+			'taxonomy' => $taxonomy,
+			'terms'    => $terms,
+			'field'    => $field,
+			'operator' => $operator,
+		);
+
+		$tax_query        = new \WP_Tax_Query( array() );
+		$include_children = ! array_key_exists( 'include_children', $clause ) || $clause['include_children'];
+
+		if ( $include_children && is_taxonomy_hierarchical( $taxonomy ) ) {
+			$tax_query->transform_query( $query, 'term_id' );
+
+			if ( is_wp_error( $query ) ) {
+				return $query;
+			}
+
+			$with_children = array();
+			foreach ( (array) $query['terms'] as $term ) {
+				$with_children   = array_merge( $with_children, (array) get_term_children( $term, $taxonomy ) );
+				$with_children[] = $term;
+			}
+			$query['terms'] = $with_children;
+		}
+
+		$tax_query->transform_query( $query, 'term_taxonomy_id' );
+
+		if ( is_wp_error( $query ) ) {
+			return $query;
+		}
+
+		return array_values( array_unique( array_map( 'intval', (array) $query['terms'] ) ) );
 	}
 
 	/**
