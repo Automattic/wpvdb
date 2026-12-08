@@ -46,10 +46,17 @@ require_once WPVDB_PLUGIN_DIR . 'includes/wpvdb-runtime.php';
  * define( 'WPVDB_AUTOMATTIC_API_KEY', 'your-automattic-api-key' );
  */
 
-// Include the Composer autoloader.
-if ( file_exists( WPVDB_PLUGIN_DIR . 'vendor/autoload.php' ) ) {
-	require_once WPVDB_PLUGIN_DIR . 'vendor/autoload.php';
-}
+// Include the Composer autoloader, unless WordPress (7.0+) ships its own
+// php-ai-client: the bundled pre-release copy must not shadow core's classes.
+define(
+	'WPVDB_BUNDLED_AI_CLIENT',
+	wpvdb_load_vendor_autoloader(
+		WPVDB_PLUGIN_DIR . 'vendor/autoload.php',
+		static function () {
+			return wpvdb_has_other_ai_client( WPVDB_PLUGIN_DIR . 'vendor' );
+		}
+	)
+);
 
 // Initialize Action Scheduler.
 if ( ! wpvdb_is_playground_runtime() && file_exists( WPVDB_PLUGIN_DIR . 'vendor/woocommerce/action-scheduler/action-scheduler.php' ) ) {

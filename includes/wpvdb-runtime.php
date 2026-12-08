@@ -109,3 +109,73 @@ add_filter(
 	10,
 	2
 );
+
+if ( ! function_exists( 'wpvdb_load_vendor_autoloader' ) ) {
+	/**
+	 * Load the plugin's Composer autoloader unless another php-ai-client is available.
+	 *
+	 * Composer registers its loader with prepend, so the bundled pre-release
+	 * php-ai-client would shadow the copy WordPress 7.0+ ships. The loader is
+	 * unregistered before probing, so the bundled copy can't answer the probe
+	 * itself. When another copy is available, the loader stays off: the plugin
+	 * requires its own classes directly, Action Scheduler loads itself, and the
+	 * Composer packages are only used by the bundled SDK paths, which
+	 * Core::get_embedding() skips in that case.
+	 *
+	 * @param string   $autoload_file Path to vendor/autoload.php.
+	 * @param callable $has_ai_client Returns whether php-ai-client is loadable without this plugin's loader.
+	 * @return bool Whether the bundled php-ai-client is in use.
+	 */
+	function wpvdb_load_vendor_autoloader( $autoload_file, $has_ai_client ) {
+		if ( ! file_exists( $autoload_file ) ) {
+			return false;
+		}
+
+		// Not require_once: Composer's autoload.php returns the same cached
+		// loader on every include, while require_once returns true on a repeat.
+		$loader = require $autoload_file;
+
+		if ( ! $loader instanceof \Composer\Autoload\ClassLoader ) {
+			return ! $has_ai_client();
+		}
+
+		$loader->unregister();
+
+		if ( $has_ai_client() ) {
+			return false;
+		}
+
+		$loader->register( true );
+		return true;
+	}
+}
+
+if ( ! function_exists( 'wpvdb_has_other_ai_client' ) ) {
+	/**
+	 * Whether a php-ai-client other than this plugin's bundled copy is loadable.
+	 *
+	 * The bundled copy may already be loaded when something else served it
+	 * before this plugin's loader was unregistered (a test harness, or code
+	 * that included vendor/autoload.php early), so a bare class_exists() would
+	 * mistake it for core's.
+	 *
+	 * @param string $vendor_dir This plugin's vendor directory.
+	 * @return bool
+	 */
+	function wpvdb_has_other_ai_client( $vendor_dir ) {
+		$class_name = 'WordPress\\AiClient\\AiClient';
+
+		if ( ! class_exists( $class_name ) ) {
+			return false;
+		}
+
+		$class_file = realpath( (string) ( new \ReflectionClass( $class_name ) )->getFileName() );
+		$vendor_dir = realpath( $vendor_dir );
+
+		if ( false === $class_file || false === $vendor_dir ) {
+			return true;
+		}
+
+		return 0 !== strpos( $class_file, rtrim( $vendor_dir, '/\\' ) . DIRECTORY_SEPARATOR );
+	}
+}
