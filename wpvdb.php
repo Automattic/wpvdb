@@ -48,7 +48,19 @@ require_once WPVDB_PLUGIN_DIR . 'includes/wpvdb-runtime.php';
 
 // Include the Composer autoloader.
 if ( file_exists( WPVDB_PLUGIN_DIR . 'vendor/autoload.php' ) ) {
-	require_once WPVDB_PLUGIN_DIR . 'vendor/autoload.php';
+	// WordPress 7.0+ ships its own php-ai-client and registers its autoloader
+	// before plugins load. Composer prepends this plugin's loader, so without
+	// the wrapper below the bundled pre-release copy would shadow core's classes.
+	$wpvdb_core_ai_client = class_exists( 'WordPress\AiClient\AiClient' );
+	$wpvdb_loader         = require_once WPVDB_PLUGIN_DIR . 'vendor/autoload.php';
+
+	if ( $wpvdb_core_ai_client && $wpvdb_loader instanceof \Composer\Autoload\ClassLoader ) {
+		$wpvdb_loader->unregister();
+		spl_autoload_register( wpvdb_vendor_autoloader( $wpvdb_loader ), true, true );
+	}
+
+	define( 'WPVDB_BUNDLED_AI_CLIENT', ! $wpvdb_core_ai_client );
+	unset( $wpvdb_core_ai_client, $wpvdb_loader );
 }
 
 // Initialize Action Scheduler.

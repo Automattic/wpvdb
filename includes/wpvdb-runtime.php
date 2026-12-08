@@ -109,3 +109,24 @@ add_filter(
 	10,
 	2
 );
+
+if ( ! function_exists( 'wpvdb_vendor_autoloader' ) ) {
+	/**
+	 * Wrap the plugin's Composer class loader so it never serves php-ai-client classes.
+	 *
+	 * Used when WordPress provides its own php-ai-client (7.0+). Every other
+	 * namespace is still resolved by the plugin's loader.
+	 *
+	 * @param object $loader Composer ClassLoader, or anything with a loadClass() method.
+	 * @return callable Autoloader for spl_autoload_register().
+	 */
+	function wpvdb_vendor_autoloader( $loader ) {
+		return static function ( $class_name ) use ( $loader ) {
+			if ( 0 === strncmp( $class_name, 'WordPress\\AiClient\\', 19 ) ) {
+				return;
+			}
+
+			$loader->loadClass( $class_name );
+		};
+	}
+}

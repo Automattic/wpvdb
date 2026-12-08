@@ -210,7 +210,10 @@ class Core {
 			return new \WP_Error( 'embedding_error', __( 'API base URL is required for embedding.', 'wpvdb' ) );
 		}
 
-		$skip_sdk = \wpvdb_is_playground_runtime();
+		// The SDK paths below use APIs of the bundled pre-release php-ai-client.
+		// When WordPress provides its own copy, send the HTTP request directly
+		// instead of mixing library versions or changing core's provider registry.
+		$skip_sdk = \wpvdb_is_playground_runtime() || ( defined( 'WPVDB_BUNDLED_AI_CLIENT' ) && ! WPVDB_BUNDLED_AI_CLIENT );
 
 		// Prefer PHP AI Client embeddings when using the default OpenAI endpoint.
 		if ( ! $skip_sdk ) {
