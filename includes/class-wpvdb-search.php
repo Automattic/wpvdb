@@ -806,8 +806,9 @@ class Search {
 	/**
 	 * Check how many terms the clauses of a validated group expand to.
 	 *
-	 * Only clauses that pull in child terms can grow past what the request
-	 * listed, so only those are resolved.
+	 * Only clauses that pull in child terms, or look terms up by name (several
+	 * terms can share one), can grow past what the request listed, so only
+	 * those are resolved.
 	 *
 	 * @param array $group Clean group from clean_tax_group().
 	 * @param int   $limit Most terms a clause may expand to.
@@ -830,8 +831,9 @@ class Search {
 			}
 
 			$uses_terms = ! in_array( $child['operator'], array( 'EXISTS', 'NOT EXISTS' ), true ) && ! empty( $child['terms'] );
+			$can_grow   = 'name' === $child['field'] || ( $child['include_children'] && is_taxonomy_hierarchical( $child['taxonomy'] ) );
 
-			if ( ! $uses_terms || ! $child['include_children'] || ! is_taxonomy_hierarchical( $child['taxonomy'] ) ) {
+			if ( ! $uses_terms || ! $can_grow ) {
 				continue;
 			}
 
@@ -875,6 +877,7 @@ class Search {
 			}
 
 			$clean = array();
+			$lists = array();
 
 			foreach ( $node as $part => $value ) {
 				if ( is_scalar( $value ) ) {
@@ -882,14 +885,43 @@ class Search {
 					continue;
 				}
 
-				$is_bound = in_array( $part, array( 'after', 'before' ), true ) && is_array( $value );
-				$parts    = $is_bound ? array_intersect_key( $value, array_flip( array( 'year', 'month', 'day', 'hour', 'minute', 'second' ) ) ) : array();
-
-				if ( ! $is_bound || count( $parts ) !== count( $value ) || count( array_filter( $parts, 'is_scalar' ) ) !== count( $parts ) ) {
-					return self::invalid_filters( __( 'date_query values must be scalars, or date parts for after and before.', 'wpvdb' ) );
+				if ( ! is_array( $value ) || in_array( $part, array( 'compare', 'inclusive' ), true ) || count( array_filter( $value, 'is_scalar' ) ) !== count( $value ) ) {
+					return self::invalid_filters( __( 'date_query values must be scalars, lists of scalars for date parts, or date parts for after and before.', 'wpvdb' ) );
 				}
 
-				$clean[ $part ] = $parts;
+				if ( in_array( $part, array( 'after', 'before' ), true ) ) {
+					$parts = array_intersect_key( $value, array_flip( array( 'year', 'month', 'day', 'hour', 'minute', 'second' ) ) );
+
+					if ( count( $parts ) !== count( $value ) ) {
+						return self::invalid_filters( __( 'date_query values must be scalars, lists of scalars for date parts, or date parts for after and before.', 'wpvdb' ) );
+					}
+
+					$clean[ $part ] = $parts;
+					continue;
+				}
+
+				// A date part takes a list of values for the IN and BETWEEN comparisons.
+				if ( array() === $value || count( array_filter( array_keys( $value ), 'is_int' ) ) !== count( $value ) ) {
+					return self::invalid_filters( __( 'date_query values must be scalars, lists of scalars for date parts, or date parts for after and before.', 'wpvdb' ) );
+				}
+
+				if ( count( $value ) > (int) $limits['max_list_items'] ) {
+					/* translators: %d: maximum number of values. */
+					return self::invalid_filters( sprintf( __( 'date_query date parts accept at most %d values.', 'wpvdb' ), (int) $limits['max_list_items'] ) );
+				}
+
+				$clean[ $part ] = array_values( $value );
+				$lists[]        = $part;
+			}
+
+			$compare = isset( $clean['compare'] ) && is_string( $clean['compare'] ) ? strtoupper( $clean['compare'] ) : '';
+
+			if ( in_array( $compare, array( 'BETWEEN', 'NOT BETWEEN' ), true ) ) {
+				foreach ( $lists as $part ) {
+					if ( 2 !== count( $clean[ $part ] ) ) {
+						return self::invalid_filters( __( 'date_query BETWEEN comparisons take exactly two values.', 'wpvdb' ) );
+					}
+				}
 			}
 
 			return $clean;
@@ -1075,6 +1107,16 @@ class Search {
 	 */
 	private static function resolve_tax_term_ids( array $clause, $limit = 0 ) {
 		$taxonomy = isset( $clause['taxonomy'] ) && is_string( $clause['taxonomy'] ) ? $clause['taxonomy'] : '';
+
+		// Like core, take term_taxonomy_ids without a taxonomy: those IDs
+		// already say which taxonomy they belong to. Only filters built in PHP
+		// can look like this, because request validation requires a taxonomy
+		// and refuses this field.
+		if ( '' === $taxonomy && isset( $clause['field'] ) && 'term_taxonomy_id' === $clause['field'] ) {
+			$terms = array_filter( isset( $clause['terms'] ) ? (array) $clause['terms'] : array(), 'is_scalar' );
+
+			return array_values( array_filter( wp_parse_id_list( $terms ) ) );
+		}
 
 		if ( '' === $taxonomy || ! taxonomy_exists( $taxonomy ) || ! class_exists( '\WP_Tax_Query' ) ) {
 			return new \WP_Error( 'invalid_taxonomy', 'Invalid taxonomy.' );

@@ -41,7 +41,7 @@ namespace {
 		 * Terms are looked up inside the clause's taxonomy, as core does.
 		 * $GLOBALS['wpvdb_test_term_ids'] maps taxonomy to slug and ID. Slugs
 		 * and names resolve through their taxonomy's map and unknown ones are
-		 * dropped. Numeric terms resolve to themselves unless the ID belongs to
+		 * dropped. A name can map to several IDs, as terms can share a name. Numeric terms resolve to themselves unless the ID belongs to
 		 * another taxonomy. Each lookup is counted in
 		 * $GLOBALS['wpvdb_test_term_lookups'].
 		 */
@@ -72,7 +72,7 @@ namespace {
 							$resolved[] = (int) $term;
 						}
 					} elseif ( isset( $known[ $term ] ) ) {
-						$resolved[] = $known[ $term ];
+						$resolved = array_merge( $resolved, (array) $known[ $term ] );
 					}
 				}
 
@@ -315,6 +315,7 @@ namespace WPVDB\Tests\Unit {
 				'term_taxonomy_id field'               => array( array( array( 'taxonomy' => 'post_tag', 'field' => 'term_taxonomy_id', 'terms' => array( 77 ) ) ) ),
 				'too many terms'                       => array( array( array( 'taxonomy' => 'post_tag', 'terms' => range( 1, 21 ) ) ) ),
 				'nesting past the depth limit'         => array( array( array( array( $clause ) ) ) ),
+				'term_taxonomy_id without a taxonomy'  => array( array( array( 'field' => 'term_taxonomy_id', 'terms' => array( 9 ) ) ) ),
 				'unknown clause key'                   => array( array( array( 'taxonomy' => 'category', 'terms' => array( 1 ), 'alias' => 'e' ) ) ),
 			);
 		}
@@ -327,6 +328,26 @@ namespace WPVDB\Tests\Unit {
 			// One lookup turns the slug into an ID. The expanded list is over
 			// the limit, so the lookup that would load every child never runs.
 			$this->assertSame( 1, $GLOBALS['wpvdb_test_term_lookups'] );
+		}
+
+		public function test_terms_sharing_a_name_count_toward_the_resolved_term_limit() {
+			$GLOBALS['wpvdb_test_term_ids']['category']['Sports'] = range( 2000, 2500 );
+			$GLOBALS['wpvdb_test_term_ids']['post_tag']['Sports'] = range( 3000, 3500 );
+
+			foreach ( array( 'category', 'post_tag' ) as $taxonomy ) {
+				$this->assert_rejected(
+					array(
+						'tax_query' => array(
+							array(
+								'taxonomy'         => $taxonomy,
+								'field'            => 'name',
+								'terms'            => array( 'Sports' ),
+								'include_children' => false,
+							),
+						),
+					)
+				);
+			}
 		}
 
 		public function test_child_terms_shared_by_two_requested_terms_count_once() {
@@ -379,6 +400,61 @@ namespace WPVDB\Tests\Unit {
 
 		public function test_nested_array_in_a_date_clause_is_rejected() {
 			$this->assert_rejected( array( 'date_query' => array( array( 'after' => '2025-01-01', 'compare' => array( array( 'year' => 2020 ) ) ) ) ) );
+		}
+
+		public function test_date_parts_accept_a_list_of_values() {
+			$clean = Search::validate_request_filters(
+				array(
+					'date_query' => array(
+						array(
+							'year'    => array( 2024, '2025' ),
+							'compare' => 'IN',
+						),
+						array(
+							'hour'    => array( 9, 17 ),
+							'compare' => 'between',
+						),
+					),
+				)
+			);
+
+			$this->assertSame(
+				array(
+					'date_query' => array(
+						'relation' => 'AND',
+						array(
+							'year'    => array( 2024, '2025' ),
+							'compare' => 'IN',
+						),
+						array(
+							'hour'    => array( 9, 17 ),
+							'compare' => 'between',
+						),
+					),
+				),
+				$clean
+			);
+		}
+
+		/**
+		 * @dataProvider malformed_date_part_lists
+		 */
+		public function test_date_part_list_that_is_not_a_bounded_list_of_scalars_is_rejected( array $clause ) {
+			$this->assert_rejected( array( 'date_query' => array( $clause ) ) );
+		}
+
+		public function malformed_date_part_lists() {
+			return array(
+				'array inside the list'         => array( array( 'year' => array( 2024, array( 2025 ) ), 'compare' => 'IN' ) ),
+				'keyed list'                    => array( array( 'year' => array( 'first' => 2024 ), 'compare' => 'IN' ) ),
+				'empty list'                    => array( array( 'year' => array(), 'compare' => 'IN' ) ),
+				'too many values'               => array( array( 'dayofyear' => range( 1, 101 ), 'compare' => 'IN' ) ),
+				'three values for BETWEEN'      => array( array( 'hour' => array( 9, 12, 17 ), 'compare' => 'BETWEEN' ) ),
+				'one value for NOT BETWEEN'     => array( array( 'hour' => array( 9 ), 'compare' => 'not between' ) ),
+				'list for inclusive'            => array( array( 'after' => '2025-01-01', 'inclusive' => array( 1 ) ) ),
+				'unknown part in a date bound'  => array( array( 'after' => array( 'year' => 2025, 'column' => 'x' ) ) ),
+				'array inside a date bound'     => array( array( 'after' => array( 'year' => array( 2025 ) ) ) ),
+			);
 		}
 
 		public function test_oversized_list_filter_is_rejected() {
@@ -592,6 +668,14 @@ namespace WPVDB\Tests\Unit {
 
 			$this->assertStringContainsString( '0 = 1', $compiled['tax'] );
 			$this->assertStringNotContainsString( 'SELECT', $compiled['tax'] );
+		}
+
+		public function test_term_taxonomy_ids_without_a_taxonomy_from_php_callers_are_applied() {
+			$compiled = $this->compile( array( array( 'field' => 'term_taxonomy_id', 'terms' => array( 9, '12', 0, 'x' ) ) ) );
+			$slugs    = $this->compile( array( array( 'field' => 'slug', 'terms' => array( 'news' ) ) ) );
+
+			$this->assertSame( '( ' . $this->first_match_sql( array( 9, 12 ) ) . ' IS NOT NULL )', $compiled['tax'], 'Core takes these IDs as given, since they already identify the taxonomy.' );
+			$this->assertSame( '( 0 = 1 )', $slugs['tax'], 'Any other field needs a taxonomy to look the terms up in.' );
 		}
 
 		public function test_single_clause_passed_without_a_list_by_php_callers_is_applied() {
