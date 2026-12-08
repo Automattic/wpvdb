@@ -11,8 +11,11 @@ use WordPress\AiClient\AiClient;
 use WordPress\AiClient\ProviderImplementations\OpenAi\OpenAiProvider;
 use WordPress\AiClient\Providers\Http\DTO\ApiKeyRequestAuthentication;
 use WordPress\AiClient\Providers\Http\DTO\Request;
+use WordPress\AiClient\Providers\Http\DTO\RequestOptions;
 use WordPress\AiClient\Providers\Http\Enums\HttpMethodEnum;
-use WordPress\AiClient\Providers\Http\HttpTransporterFactory;
+use Http\Discovery\Psr18ClientDiscovery;
+use WordPress\AiClient\Providers\Http\Contracts\ClientWithOptionsInterface;
+use WordPress\AiClient\Providers\Http\HttpTransporter;
 
 defined( 'ABSPATH' ) || exit;
 
@@ -210,6 +213,18 @@ class Core {
 			return new \WP_Error( 'embedding_error', __( 'API base URL is required for embedding.', 'wpvdb' ) );
 		}
 
+		// The key travels in the Authorization header, so refuse plain HTTP
+		// (unless the operator opted in) and any endpoint a wp-config key is
+		// not approved for, before anything is sent.
+		if ( ! Settings::is_api_base_scheme_allowed( $api_base ) ) {
+			return new \WP_Error( 'wpvdb_insecure_api_base', __( 'The provider endpoint must use HTTPS.', 'wpvdb' ) );
+		}
+
+		if ( ! Settings::is_api_base_allowed_for_key( $api_key, $api_base ) ) {
+			Logger::warning( 'Refused to send a wp-config API key to an unapproved endpoint.', array( 'model' => $model ) );
+			return new \WP_Error( 'wpvdb_api_base_not_allowed', __( 'This API key may not be sent to the configured provider endpoint.', 'wpvdb' ) );
+		}
+
 		// The SDK paths below use APIs of the bundled pre-release php-ai-client.
 		// When WordPress provides its own copy, send the HTTP request directly
 		// instead of mixing library versions or changing core's provider registry.
@@ -244,7 +259,7 @@ class Core {
 
 		if ( ! $skip_sdk ) {
 			try {
-				$transporter = HttpTransporterFactory::createTransporter();
+				$transporter = self::create_redirect_safe_transporter();
 				$request     = new Request(
 					HttpMethodEnum::POST(),
 					$url,
@@ -255,7 +270,11 @@ class Core {
 				$auth    = new ApiKeyRequestAuthentication( $api_key );
 				$request = $auth->authenticate( $request );
 
-				$response         = $transporter->send( $request );
+				// Never follow a redirect: it would re-send the key to another origin.
+				$options = new RequestOptions();
+				$options->setMaxRedirects( 0 );
+
+				$response         = $transporter->send( $request, $options );
 				$code             = $response->getStatusCode();
 				$data             = $response->getData();
 				$used_transporter = true;
@@ -274,15 +293,17 @@ class Core {
 		if ( ! $used_transporter ) {
 			// Fallback to wp_remote_post if transporter or SDK pieces are unavailable.
 			$args = array(
-				'headers' => array_merge(
+				'headers'     => array_merge(
 					array(
 						'Content-Type'  => 'application/json',
 						'Authorization' => 'Bearer ' . $api_key,
 					),
 					$extra_headers
 				),
-				'body'    => wp_json_encode( $body ),
-				'timeout' => 30,
+				'body'        => wp_json_encode( $body ),
+				'timeout'     => 30,
+				// Never follow a redirect: it would re-send the key to another origin.
+				'redirection' => 0,
 			);
 
 			$response = wp_remote_post( $url, $args );
@@ -291,6 +312,10 @@ class Core {
 			}
 			$code = wp_remote_retrieve_response_code( $response );
 			$data = json_decode( wp_remote_retrieve_body( $response ), true );
+		}
+
+		if ( (int) $code >= 300 && (int) $code < 400 ) {
+			return new \WP_Error( 'embedding_redirect_refused', sprintf( 'Failed to get embedding: the provider endpoint answered with a %d redirect, which is not followed.', (int) $code ) );
 		}
 
 		if ( 200 !== $code ) {
@@ -336,6 +361,28 @@ class Core {
 		Cache::set_embedding( $text, $model, $embedding );
 
 		return $embedding;
+	}
+
+	/**
+	 * Build a PHP AI Client transporter whose HTTP client honors request options.
+	 *
+	 * The transporter only passes RequestOptions (including maxRedirects = 0)
+	 * to clients that implement ClientWithOptionsInterface or look like Guzzle.
+	 * Any other discovered PSR-18 client would silently drop the option and
+	 * might follow a redirect with the key attached, so it is not used and the
+	 * caller falls back to wp_remote_post() with redirection disabled.
+	 *
+	 * @return HttpTransporter
+	 * @throws \RuntimeException When no suitable client is available.
+	 */
+	private static function create_redirect_safe_transporter() {
+		$client = Psr18ClientDiscovery::find();
+
+		if ( ! $client instanceof ClientWithOptionsInterface ) {
+			throw new \RuntimeException( 'The discovered HTTP client does not accept request options.' );
+		}
+
+		return new HttpTransporter( $client );
 	}
 
 	/**

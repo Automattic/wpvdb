@@ -43,6 +43,14 @@ class Settings {
 	);
 
 	/**
+	 * Providers whose endpoint can be changed from the settings screen.
+	 *
+	 * Other providers always use their registry endpoint; a submitted
+	 * `api_base` for them is ignored.
+	 */
+	const CUSTOM_API_BASE_PROVIDERS = array( 'automattic', 'voyage' );
+
+	/**
 	 * Get default settings values that depend on registries.
 	 *
 	 * Model defaults live in Models metadata and cannot be expressed in a PHP
@@ -187,10 +195,18 @@ class Settings {
 				}
 			}
 
-			// Validate API base URL.
-			if ( ! empty( $provider_settings['api_base'] ) ) {
+			// Validate API base URL. Only providers with an endpoint field accept
+			// one, and the API key is sent there, so it must use HTTPS.
+			if ( ! empty( $provider_settings['api_base'] ) && in_array( $provider, self::CUSTOM_API_BASE_PROVIDERS, true ) ) {
 				$url = Utils::validate_url( $provider_settings['api_base'] );
-				if ( false !== $url ) {
+				if ( false !== $url && ! self::is_api_base_scheme_allowed( $url ) ) {
+					add_settings_error(
+						'wpvdb_settings',
+						'wpvdb_insecure_api_base_' . $provider,
+						esc_html__( 'The API endpoint was not saved because it does not use HTTPS.', 'wpvdb' ),
+						'error'
+					);
+				} elseif ( false !== $url ) {
 					$validated[ $provider ]['api_base'] = self::normalize_api_base_for_provider( $provider, $url );
 				}
 			}
@@ -230,7 +246,7 @@ class Settings {
 	 * @return \WP_Error|null WP_Error when the provider rejects the credentials, null otherwise.
 	 */
 	private static function validate_provider_api_key( $provider, $api_key, $provider_settings ) {
-		$submitted_base = isset( $provider_settings['api_base'] ) && is_string( $provider_settings['api_base'] )
+		$submitted_base = isset( $provider_settings['api_base'] ) && is_string( $provider_settings['api_base'] ) && in_array( $provider, self::CUSTOM_API_BASE_PROVIDERS, true )
 			? $provider_settings['api_base']
 			: '';
 		$api_base       = '' !== $submitted_base
@@ -644,6 +660,10 @@ class Settings {
 		$settings = get_option( 'wpvdb_settings', array() );
 		$provider = isset( $settings['active_provider'] ) ? $settings['active_provider'] : 'openai';
 
+		if ( self::is_api_key_externally_managed( $provider ) ) {
+			return self::get_trusted_api_base( $provider );
+		}
+
 		// Get the API base from the provider registry.
 		$api_base = Providers::get_api_base( $provider );
 
@@ -666,6 +686,12 @@ class Settings {
 	 * @return string API base URL or empty string if not found
 	 */
 	public static function get_api_base_for_provider( $provider ) {
+		// A key defined outside this site's settings only goes to the endpoint
+		// approved alongside it, never to a per-site override.
+		if ( self::is_api_key_externally_managed( $provider ) ) {
+			return self::get_trusted_api_base( $provider );
+		}
+
 		$settings = get_option( 'wpvdb_settings', array() );
 
 		if ( ! is_array( $settings ) ) {
@@ -678,6 +704,134 @@ class Settings {
 		}
 
 		return Providers::get_api_base( $provider );
+	}
+
+	/**
+	 * Name of the wp-config constant that holds a provider's API key.
+	 *
+	 * @param string $provider Provider name.
+	 * @return string Constant name, e.g. WPVDB_OPENAI_API_KEY.
+	 */
+	private static function get_api_key_constant_name( $provider ) {
+		return 'WPVDB_' . strtoupper( sanitize_key( (string) $provider ) ) . '_API_KEY';
+	}
+
+	/**
+	 * Whether a provider's API key comes from wp-config rather than this site's settings.
+	 *
+	 * On multisite or a managed host the constant is set by the operator and is
+	 * not meant to be readable by a per-site administrator.
+	 *
+	 * @param string $provider Provider name.
+	 * @return bool
+	 */
+	public static function is_api_key_externally_managed( $provider ) {
+		$constant = self::get_api_key_constant_name( $provider );
+
+		return defined( $constant ) && '' !== (string) \constant( $constant );
+	}
+
+	/**
+	 * Endpoint an externally managed key may be sent to.
+	 *
+	 * The operator who defines `WPVDB_{PROVIDER}_API_KEY` can approve another
+	 * endpoint with `WPVDB_{PROVIDER}_API_BASE`; otherwise the provider's
+	 * registry endpoint is used.
+	 *
+	 * @param string $provider Provider name.
+	 * @return string API base URL, or an empty string when none is known.
+	 */
+	public static function get_trusted_api_base( $provider ) {
+		$constant = 'WPVDB_' . strtoupper( sanitize_key( (string) $provider ) ) . '_API_BASE';
+
+		if ( defined( $constant ) ) {
+			$url = Utils::validate_url( (string) \constant( $constant ) );
+			if ( false !== $url ) {
+				return self::normalize_api_base_for_provider( $provider, $url );
+			}
+		}
+
+		return Providers::get_api_base( $provider );
+	}
+
+	/**
+	 * Whether an API key may be sent to a given endpoint.
+	 *
+	 * Keys from `WPVDB_*_API_KEY` constants are bound to the endpoint returned
+	 * by get_trusted_api_base() for their provider (same scheme, host and port).
+	 * Keys from this site's own settings are not restricted here.
+	 *
+	 * @param string $api_key  API key about to be sent.
+	 * @param string $api_base Endpoint it would be sent to.
+	 * @return bool
+	 */
+	public static function is_api_base_allowed_for_key( $api_key, $api_base ) {
+		if ( ! is_string( $api_key ) || '' === $api_key ) {
+			return true;
+		}
+
+		foreach ( array_keys( Providers::get_available_providers() ) as $provider ) {
+			if ( ! self::is_api_key_externally_managed( $provider ) ) {
+				continue;
+			}
+
+			if ( ! hash_equals( (string) \constant( self::get_api_key_constant_name( $provider ) ), $api_key ) ) {
+				continue;
+			}
+
+			$trusted = self::get_trusted_api_base( $provider );
+
+			return '' !== $trusted && self::get_url_origin( $trusted ) === self::get_url_origin( $api_base );
+		}
+
+		return true;
+	}
+
+	/**
+	 * Whether an endpoint URL uses a scheme the plugin will send keys over.
+	 *
+	 * HTTPS is required unless the operator opts in to plain HTTP for a local
+	 * development endpoint, with the WPVDB_ALLOW_INSECURE_API_BASE constant or
+	 * the `wpvdb_allow_insecure_api_base` filter.
+	 *
+	 * @param string $url Endpoint URL.
+	 * @return bool
+	 */
+	public static function is_api_base_scheme_allowed( $url ) {
+		$scheme = strtolower( (string) wp_parse_url( (string) $url, PHP_URL_SCHEME ) );
+
+		if ( 'https' === $scheme ) {
+			return true;
+		}
+
+		$allow_insecure = defined( 'WPVDB_ALLOW_INSECURE_API_BASE' ) && \constant( 'WPVDB_ALLOW_INSECURE_API_BASE' );
+
+		/**
+		 * Filters whether plain-HTTP provider endpoints are allowed.
+		 *
+		 * @param bool   $allow_insecure Default from WPVDB_ALLOW_INSECURE_API_BASE, false when undefined.
+		 * @param string $url            Endpoint URL.
+		 */
+		return 'http' === $scheme && (bool) apply_filters( 'wpvdb_allow_insecure_api_base', $allow_insecure, $url );
+	}
+
+	/**
+	 * Scheme, host and port of a URL, for same-origin comparisons.
+	 *
+	 * @param string $url URL.
+	 * @return string Origin such as https://api.openai.com:443, or '' when unparsable.
+	 */
+	private static function get_url_origin( $url ) {
+		$parts = wp_parse_url( (string) $url );
+
+		if ( ! is_array( $parts ) || empty( $parts['scheme'] ) || empty( $parts['host'] ) ) {
+			return '';
+		}
+
+		$scheme = strtolower( $parts['scheme'] );
+		$port   = isset( $parts['port'] ) ? (int) $parts['port'] : ( 'https' === $scheme ? 443 : 80 );
+
+		return $scheme . '://' . strtolower( $parts['host'] ) . ':' . $port;
 	}
 
 	/**

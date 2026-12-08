@@ -149,6 +149,14 @@ define('WPVDB_OPENAI_API_KEY', 'your-openai-api-key');
 define('WPVDB_AUTOMATTIC_API_KEY', 'your-automattic-api-key');
 ```
 
+A key defined this way is only sent to the provider's default endpoint, even if a site administrator sets another endpoint in the plugin settings. To approve a different endpoint for it, define the matching `_API_BASE` constant next to the key:
+
+```php
+define('WPVDB_AUTOMATTIC_API_BASE', 'https://your-approved-endpoint.example/v1/');
+```
+
+Provider endpoints must use HTTPS. For a local development endpoint over plain HTTP, opt in with `define('WPVDB_ALLOW_INSECURE_API_BASE', true);` or the `wpvdb_allow_insecure_api_base` filter. Redirects from the endpoint are never followed.
+
 ## Documentation
 
 For more detailed documentation, please see the [Wiki](https://github.com/your-username/wpvdb/wiki).
