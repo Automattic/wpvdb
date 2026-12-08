@@ -287,7 +287,7 @@ class Core {
 
 			$response = wp_remote_post( $url, $args );
 			if ( is_wp_error( $response ) ) {
-				return $response;
+				return self::provider_error( $response->get_error_code(), __( 'Failed to get embedding: the provider could not be reached.', 'wpvdb' ), $response->get_error_message(), 0, $api_key );
 			}
 			$code = wp_remote_retrieve_response_code( $response );
 			$data = json_decode( wp_remote_retrieve_body( $response ), true );
@@ -307,7 +307,14 @@ class Core {
 			} elseif ( $status_code >= 500 && $status_code < 600 ) {
 				$error_code = 'embedding_provider_error';
 			}
-			return new \WP_Error( $error_code, 'Failed to get embedding: ' . $code . ' ' . ( is_string( $data ) ? $data : wp_json_encode( $data ) ) );
+			return self::provider_error(
+				$error_code,
+				/* translators: %d: HTTP status code returned by the embedding provider. */
+				sprintf( __( 'Failed to get embedding: the provider returned HTTP %d.', 'wpvdb' ), $status_code ),
+				$code . ' ' . ( is_string( $data ) ? $data : wp_json_encode( $data ) ),
+				$status_code,
+				$api_key
+			);
 		}
 
 		if ( 'a8c_nomic_native' === $response_format ) {
@@ -315,7 +322,7 @@ class Core {
 			// signal but still try the embeddings array first since Ray Serve has
 			// returned successful payloads without a status field in the past.
 			if ( isset( $data['status'] ) && 'ok' !== $data['status'] ) {
-				return new \WP_Error( 'embedding_error', 'Nomic upstream returned status: ' . wp_json_encode( $data['status'] ) );
+				return self::provider_error( 'embedding_error', __( 'Failed to get embedding: the provider reported an error.', 'wpvdb' ), 'Nomic upstream returned status: ' . wp_json_encode( $data['status'] ), 0, $api_key );
 			}
 			if ( ! isset( $data['embeddings'][0] ) || ! is_array( $data['embeddings'][0] ) ) {
 				return new \WP_Error( 'embedding_error', 'Invalid native Nomic embedding response structure.' );
@@ -536,6 +543,98 @@ class Core {
 	 */
 	public static function log_error( $message, $context = array() ) {
 		Logger::error( $message, $context );
+	}
+
+	/**
+	 * The most recent provider error and what the provider said about it.
+	 *
+	 * @var array{error: \WP_Error|null, detail: string}
+	 */
+	private static $last_provider_error = array(
+		'error'  => null,
+		'detail' => '',
+	);
+
+	/**
+	 * Build an embedding error whose message is safe to return to any caller.
+	 *
+	 * What the provider or the HTTP layer said (response body, hosts, account
+	 * details) is logged and kept for get_error_detail(). It is not put in the
+	 * error message or the error data, because other plugins pass this error
+	 * straight into REST responses.
+	 *
+	 * @param string|int $code    Error code.
+	 * @param string     $message Message written by the plugin.
+	 * @param string     $detail  Provider or transport detail.
+	 * @param int        $status  HTTP status from the provider, 0 when there is none.
+	 * @param string     $api_key Key the request was sent with, removed from the detail.
+	 * @return \WP_Error
+	 */
+	private static function provider_error( $code, $message, $detail, $status = 0, $api_key = '' ) {
+		$detail = is_string( $detail ) ? $detail : '';
+
+		// A provider can repeat the key it was sent in its answer. Keep it out
+		// of the log and the admin notice.
+		$key = is_string( $api_key ) ? trim( $api_key ) : '';
+
+		if ( '' !== $key ) {
+			$forms = array_unique( array( $key, trim( (string) wp_json_encode( $key ), '"' ) ) );
+
+			if ( strlen( $key ) >= 8 ) {
+				$detail = str_replace( $forms, '[redacted]', $detail );
+			} else {
+				// A short key is removed as a whole word only, so a placeholder
+				// key such as "x" on a local endpoint doesn't shred the text.
+				foreach ( $forms as $form ) {
+					$detail = (string) preg_replace( '/(?<![A-Za-z0-9])' . preg_quote( $form, '/' ) . '(?![A-Za-z0-9])/', '[redacted]', $detail );
+				}
+			}
+		}
+
+		$detail = function_exists( 'mb_substr' ) ? mb_substr( $detail, 0, 1000 ) : substr( $detail, 0, 1000 );
+		$error  = new \WP_Error( $code, $message );
+
+		// Error level: lower levels are dropped unless the log level is raised,
+		// and this is the only place the provider's detail gets logged.
+		Logger::error(
+			'Embedding provider error',
+			array(
+				'code'   => $code,
+				'status' => (int) $status,
+				'detail' => $detail,
+			)
+		);
+
+		self::$last_provider_error = array(
+			'error'  => $error,
+			'detail' => $detail,
+		);
+
+		return $error;
+	}
+
+	/**
+	 * Error message with the provider's own detail appended.
+	 *
+	 * Only for output that administrators see (admin tools, admin notices,
+	 * logs). The detail is available for the error most recently returned by
+	 * get_embedding() in this request.
+	 *
+	 * @param mixed $error Error returned by get_embedding().
+	 * @return string
+	 */
+	public static function get_error_detail( $error ) {
+		if ( ! is_wp_error( $error ) ) {
+			return '';
+		}
+
+		$message = (string) $error->get_error_message();
+
+		if ( self::$last_provider_error['error'] === $error && '' !== self::$last_provider_error['detail'] ) {
+			return $message . ' ' . self::$last_provider_error['detail'];
+		}
+
+		return $message;
 	}
 
 	/**

@@ -26,6 +26,7 @@ class Security {
 		'embed'   => 60,    // 60 embedding requests per minute
 		'query'   => 120,   // 120 queries per minute
 		'vectors' => 60,  // 60 vector inserts per minute
+		'reembed' => 30,  // 30 re-embed requests per minute
 	);
 
 	/**
@@ -55,16 +56,24 @@ class Security {
 		$identifier = self::get_rate_limit_identifier();
 		$cache_key  = self::RATE_LIMIT_PREFIX . $endpoint . '_' . $identifier;
 
-		// Get current count.
-		$current_count = get_transient( $cache_key );
+		// The window is fixed: it starts with the first request and ends a
+		// minute later, however many requests arrive in between.
+		$window = get_transient( $cache_key );
+		$now    = time();
 
-		if ( false === $current_count ) {
-			// First request in this minute.
-			set_transient( $cache_key, 1, MINUTE_IN_SECONDS );
+		if ( ! is_array( $window ) || ! isset( $window['count'], $window['start'] ) || $now - (int) $window['start'] >= MINUTE_IN_SECONDS ) {
+			set_transient(
+				$cache_key,
+				array(
+					'count' => 1,
+					'start' => $now,
+				),
+				MINUTE_IN_SECONDS
+			);
 			return true;
 		}
 
-		if ( $current_count >= $limit ) {
+		if ( (int) $window['count'] >= $limit ) {
 			return new \WP_Error(
 				'rate_limit_exceeded',
 				sprintf(
@@ -76,8 +85,9 @@ class Security {
 			);
 		}
 
-		// Increment counter.
-		set_transient( $cache_key, $current_count + 1, MINUTE_IN_SECONDS );
+		// Count the request without extending the window.
+		$window['count'] = (int) $window['count'] + 1;
+		set_transient( $cache_key, $window, max( 1, MINUTE_IN_SECONDS - ( $now - (int) $window['start'] ) ) );
 
 		return true;
 	}
@@ -94,42 +104,129 @@ class Security {
 			return 'user_' . $user_id;
 		}
 
-		// Fall back to IP address (with privacy considerations).
-		$ip = self::get_client_ip();
-		return 'ip_' . hash( 'sha256', $ip . wp_salt( 'nonce' ) );
+		// Fall back to the peer address (hashed for privacy). A request with no
+		// usable peer address gets one shared bucket, which only limits more.
+		$ip = self::get_rate_limit_network( self::get_client_ip() );
+		return 'ip_' . hash( 'sha256', ( '' !== $ip ? $ip : 'unknown' ) . wp_salt( 'nonce' ) );
 	}
 
 	/**
-	 * Get client IP address safely
+	 * Reduce a client address to the network that is counted as one caller.
 	 *
+	 * An IPv6 client usually has a whole /64 to pick source addresses from, so
+	 * the limit is kept per /64. IPv4-mapped IPv6 addresses count as the IPv4
+	 * address they wrap.
+	 *
+	 * @param string $ip Client IP address.
 	 * @return string
 	 */
+	private static function get_rate_limit_network( $ip ) {
+		$packed = '' !== $ip ? @inet_pton( $ip ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Invalid input falls through unchanged.
+
+		if ( false === $packed || 16 !== strlen( $packed ) ) {
+			return $ip;
+		}
+
+		if ( 0 === strpos( $packed, str_repeat( "\0", 10 ) . "\xff\xff" ) ) {
+			return (string) inet_ntop( substr( $packed, 12 ) );
+		}
+
+		return inet_ntop( substr( $packed, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
+	}
+
+	/**
+	 * Get the client IP address used to key anonymous rate limits.
+	 *
+	 * The transport peer address (REMOTE_ADDR) is the only value a client
+	 * cannot choose, so it is the default. Forwarding headers are read only
+	 * when the peer is a proxy the operator declared through the
+	 * `wpvdb_trusted_proxies` filter, and then the right-most address that is
+	 * not itself a trusted proxy wins, because every hop to the left of it was
+	 * written by the client.
+	 *
+	 * @return string Client IP address, or an empty string when the peer address is unknown.
+	 */
 	private static function get_client_ip() {
-		// Check for IP from headers (be cautious of spoofing).
-		$ip_headers = array(
-			'HTTP_X_FORWARDED_FOR',
-			'HTTP_X_REAL_IP',
-			'HTTP_CLIENT_IP',
-			'REMOTE_ADDR',
-		);
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders, WordPressVIPMinimum.Variables.RestrictedVariables.cache_constraints___SERVER__REMOTE_ADDR__ -- Validated as an IP below; only used to key uncached REST rate limits.
+		$remote_addr = isset( $_SERVER['REMOTE_ADDR'] ) ? trim( sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ) ) ) : '';
 
-		foreach ( $ip_headers as $header ) {
-			if ( ! empty( $_SERVER[ $header ] ) ) {
-				$ip = sanitize_text_field( $_SERVER[ $header ] );
+		if ( ! filter_var( $remote_addr, FILTER_VALIDATE_IP ) ) {
+			return '';
+		}
 
-				// Handle comma-separated IPs (X-Forwarded-For).
-				if ( strpos( $ip, ',' ) !== false ) {
-					$ip = trim( explode( ',', $ip )[0] );
-				}
+		/**
+		 * Filters the reverse proxies whose forwarding headers wpvdb may trust.
+		 *
+		 * Entries are IP addresses or CIDR ranges (IPv4 or IPv6). The default is
+		 * empty: forwarding headers are ignored and REMOTE_ADDR is used as is.
+		 *
+		 * @param string[] $proxies Trusted proxy addresses or ranges.
+		 */
+		$trusted_proxies = array_filter( array_map( 'strval', (array) apply_filters( 'wpvdb_trusted_proxies', array() ) ) );
 
-				// Validate IP.
-				if ( filter_var( $ip, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE ) ) {
-					return $ip;
-				}
+		if ( empty( $trusted_proxies ) || ! self::ip_matches_any( $remote_addr, $trusted_proxies ) ) {
+			return $remote_addr;
+		}
+
+		// phpcs:ignore WordPressVIPMinimum.Variables.ServerVariables.UserControlledHeaders -- Read only behind a declared trusted proxy; each hop is validated as an IP.
+		$forwarded = isset( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ? sanitize_text_field( wp_unslash( $_SERVER['HTTP_X_FORWARDED_FOR'] ) ) : '';
+		$hops      = array_reverse( array_map( 'trim', explode( ',', $forwarded ) ) );
+
+		foreach ( $hops as $hop ) {
+			if ( ! filter_var( $hop, FILTER_VALIDATE_IP ) ) {
+				// A malformed entry means the chain cannot be trusted past this point.
+				break;
+			}
+
+			if ( ! self::ip_matches_any( $hop, $trusted_proxies ) ) {
+				return $hop;
 			}
 		}
 
-		return '0.0.0.0'; // Fallback.
+		return $remote_addr;
+	}
+
+	/**
+	 * Whether an IP address matches any of the given addresses or CIDR ranges.
+	 *
+	 * @param string   $ip     IP address.
+	 * @param string[] $ranges IP addresses or CIDR ranges.
+	 * @return bool
+	 */
+	private static function ip_matches_any( $ip, array $ranges ) {
+		$ip_bin = inet_pton( $ip );
+		if ( false === $ip_bin ) {
+			return false;
+		}
+
+		foreach ( $ranges as $range ) {
+			$parts   = explode( '/', trim( $range ), 2 );
+			$net_bin = @inet_pton( $parts[0] ); // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Invalid entries are skipped.
+
+			if ( false === $net_bin || strlen( $net_bin ) !== strlen( $ip_bin ) ) {
+				continue;
+			}
+
+			$max_bits = strlen( $ip_bin ) * 8;
+			$bits     = isset( $parts[1] ) && ctype_digit( $parts[1] ) ? min( (int) $parts[1], $max_bits ) : $max_bits;
+			$bytes    = intdiv( $bits, 8 );
+			$rest     = $bits % 8;
+
+			if ( substr( $ip_bin, 0, $bytes ) !== substr( $net_bin, 0, $bytes ) ) {
+				continue;
+			}
+
+			if ( 0 === $rest ) {
+				return true;
+			}
+
+			$mask = ( 0xFF << ( 8 - $rest ) ) & 0xFF;
+			if ( ( ord( $ip_bin[ $bytes ] ) & $mask ) === ( ord( $net_bin[ $bytes ] ) & $mask ) ) {
+				return true;
+			}
+		}
+
+		return false;
 	}
 
 	/**
@@ -141,8 +238,7 @@ class Security {
 	 */
 	public static function verify_nonce( $request, $action = 'wpvdb_nonce' ) {
 		// Skip nonce check for non-admin requests if auth is disabled.
-		$require_auth = get_option( 'wpvdb_require_auth', 1 );
-		if ( empty( $require_auth ) && ! is_admin() ) {
+		if ( ! Settings::is_auth_required() && ! is_admin() ) {
 			return true;
 		}
 

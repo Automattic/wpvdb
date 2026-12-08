@@ -161,7 +161,7 @@ $voyage_model         = $provider_model( 'voyage' );
 						</select>
 						<p class="description">
 							<?php esc_html_e( 'Determine if REST API endpoints require authentication via Application Passwords. Default is to require authentication for security.', 'wpvdb' ); ?>
-							<?php if ( get_option( 'wpvdb_require_auth', 1 ) == 0 ) : ?>
+							<?php if ( ! \WPVDB\Settings::is_auth_required() ) : ?>
 								<span class="wpvdb-warning"><?php esc_html_e( 'Warning: Open access allows anyone to query your vector database.', 'wpvdb' ); ?></span>
 							<?php endif; ?>
 						</p>

@@ -25,6 +25,7 @@ class SecurityTest extends TestCase {
             'embed' => 60,
             'query' => 120,
             'vectors' => 60,
+            'reembed' => 30,
         ];
         $this->assertEquals( $expected_limits, Security::DEFAULT_LIMITS );
     }
