@@ -20,6 +20,11 @@ defined( 'ABSPATH' ) || exit;
 class Maintenance {
 
 	/**
+	 * Option that stores where the non-indexable purge stopped.
+	 */
+	const NON_INDEXABLE_PURGE_CURSOR = 'wpvdb_non_indexable_purge_cursor';
+
+	/**
 	 * Database instance
 	 *
 	 * @var Database
@@ -108,6 +113,9 @@ class Maintenance {
 
 		// Check for orphaned embeddings.
 		self::cleanup_orphaned_embeddings();
+
+		// Remove rows for posts that are no longer indexable.
+		self::cleanup_non_indexable_embeddings();
 
 		// Preload cache if enabled.
 		if ( apply_filters( 'wpvdb_maintenance_preload_cache', false ) ) {
@@ -243,6 +251,83 @@ class Maintenance {
 			Cache::invalidate_query_cache();
 			Logger::info( 'Cleaned up orphaned embeddings', array( 'count' => $deleted_count ) );
 		}
+	}
+
+	/**
+	 * Remove embeddings whose post is no longer indexable.
+	 *
+	 * Candidates are posts that are unpublished, password protected or of a post type that
+	 * is not viewable, read in doc_id order. Each one is confirmed with
+	 * Indexability::is_indexable(), so posts opted in through the
+	 * `wpvdb_is_post_indexable` filter keep their rows.
+	 *
+	 * Each run checks at most `$max_docs` candidates and stores where it
+	 * stopped, so the next run continues from there instead of rechecking the
+	 * same kept posts. The position resets once a pass reaches the end.
+	 *
+	 * @param int $max_docs  Upper bound on candidate posts checked per run.
+	 * @param int $page_size Candidates read per query.
+	 * @return int Number of posts whose embeddings were removed.
+	 */
+	public static function cleanup_non_indexable_embeddings( $max_docs = 5000, $page_size = 500 ) {
+		global $wpdb;
+
+		$table_name = $wpdb->prefix . 'wpvdb_embeddings';
+		$page_size  = max( 1, (int) $page_size );
+		$last_id    = (int) get_option( self::NON_INDEXABLE_PURGE_CURSOR, 0 );
+		$checked    = 0;
+		$removed    = 0;
+		$finished   = false;
+
+		$viewable_types = array_values( array_filter( get_post_types(), 'is_post_type_viewable' ) );
+		$type_clause    = empty( $viewable_types ) ? '' : ' OR p.post_type NOT IN (' . implode( ', ', array_fill( 0, count( $viewable_types ), '%s' ) ) . ')';
+
+		while ( $checked < $max_docs ) {
+			$params = array_merge( array( $last_id ), $viewable_types, array( $page_size ) );
+
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Table names cannot be placeholders; the post type list adds its own placeholders; maintenance reads must not be cached.
+			$doc_ids = $wpdb->get_col(
+				$wpdb->prepare(
+					"SELECT DISTINCT e.doc_id FROM {$table_name} e
+					INNER JOIN {$wpdb->posts} p ON p.ID = e.doc_id
+					WHERE e.doc_id > %d AND ( p.post_status <> 'publish' OR p.post_password <> ''{$type_clause} )
+					ORDER BY e.doc_id ASC
+					LIMIT %d",
+					...$params
+				)
+			);
+			// phpcs:enable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber
+
+			if ( empty( $doc_ids ) ) {
+				$finished = true;
+				break;
+			}
+
+			foreach ( $doc_ids as $doc_id ) {
+				$doc_id  = (int) $doc_id;
+				$last_id = $doc_id;
+				++$checked;
+
+				if ( ! Indexability::is_indexable( $doc_id ) ) {
+					// Also invalidates the query cache.
+					Database::get_instance()->delete_post_embeddings( $doc_id );
+					++$removed;
+				}
+			}
+
+			if ( count( $doc_ids ) < $page_size ) {
+				$finished = true;
+				break;
+			}
+		}
+
+		update_option( self::NON_INDEXABLE_PURGE_CURSOR, $finished ? 0 : $last_id, false );
+
+		if ( $removed > 0 ) {
+			Logger::info( 'Removed embeddings for non-indexable posts', array( 'count' => $removed ) );
+		}
+
+		return $removed;
 	}
 
 	/**
