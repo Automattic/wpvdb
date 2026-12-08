@@ -107,7 +107,16 @@ namespace WPVDB\Tests\Unit {
 			parent::tearDown();
 		}
 
-		public function test_rejected_key_notice_escapes_the_provider_error_body() {
+		public function test_rejected_key_notice_escapes_provider_supplied_text() {
+			// Markup in both places provider-related text can come from: the
+			// registered provider label and the provider's error response.
+			add_filter(
+				'wpvdb_available_providers',
+				static function ( $providers ) {
+					$providers['voyage']['label'] = 'Voyage ' . AdminOutputEscapingTest::PAYLOAD;
+					return $providers;
+				}
+			);
 			$GLOBALS['wpvdb_test_http_response'] = array(
 				'response' => array( 'code' => 401 ),
 				'body'     => wp_json_encode( array( 'error' => self::PAYLOAD ) ),
