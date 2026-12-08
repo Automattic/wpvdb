@@ -161,6 +161,29 @@ namespace WPVDB\Tests\Unit {
 			$this->assertFalse( Settings::is_api_base_allowed_for_key( 'shared-operator-key', self::FOREIGN_BASE ) );
 		}
 
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_wp_config_key_stays_bound_when_its_provider_is_filtered_out() {
+			define( 'WPVDB_VOYAGE_API_KEY', 'pa-operator-key' );
+			add_filter(
+				'wpvdb_available_providers',
+				static function ( $providers ) {
+					unset( $providers['voyage'] );
+					return $providers;
+				}
+			);
+
+			$this->assertSame( 'pa-operator-key', Settings::get_api_key_for_provider( 'voyage' ), 'The key is still handed out for the removed provider.' );
+			$this->assertFalse( Settings::is_api_base_allowed_for_key( 'pa-operator-key', self::FOREIGN_BASE ) );
+
+			$result = Core::get_embedding( 'example text', 'voyage-4-lite', self::FOREIGN_BASE, 'pa-operator-key' );
+
+			$this->assertSame( 'wpvdb_api_base_not_allowed', $result->get_error_code() );
+			$this->assertSame( array(), $GLOBALS['wpvdb_test_http_requests'] );
+		}
+
 		public function test_site_settings_key_keeps_its_configured_endpoint() {
 			update_option( 'wpvdb_settings', array( 'voyage' => array( 'api_base' => 'https://proxy.example.test/v1/' ) ) );
 

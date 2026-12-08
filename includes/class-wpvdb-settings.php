@@ -51,6 +51,12 @@ class Settings {
 	const CUSTOM_API_BASE_PROVIDERS = array( 'automattic', 'voyage' );
 
 	/**
+	 * Providers whose key can come from a `WPVDB_{PROVIDER}_API_KEY` constant
+	 * whether or not they are in the provider registry.
+	 */
+	const CONSTANT_KEY_PROVIDERS = array( 'openai', 'automattic', 'voyage' );
+
+	/**
 	 * Get default settings values that depend on registries.
 	 *
 	 * Model defaults live in Models metadata and cannot be expressed in a PHP
@@ -772,8 +778,13 @@ class Settings {
 
 		$is_constant_key = false;
 
-		// The same key can be defined for more than one provider, so check them all.
-		foreach ( array_keys( Providers::get_available_providers() ) as $provider ) {
+		// The same key can be defined for more than one provider, so check them
+		// all. The built-in providers are checked even when a filter has taken
+		// them out of the registry, because get_api_key_for_provider() still
+		// returns their constant keys.
+		$providers = array_unique( array_merge( self::CONSTANT_KEY_PROVIDERS, array_keys( Providers::get_available_providers() ) ) );
+
+		foreach ( $providers as $provider ) {
 			if ( ! self::is_api_key_externally_managed( $provider ) ) {
 				continue;
 			}
