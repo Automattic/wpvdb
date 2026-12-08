@@ -770,6 +770,9 @@ class Settings {
 			return true;
 		}
 
+		$is_constant_key = false;
+
+		// The same key can be defined for more than one provider, so check them all.
 		foreach ( array_keys( Providers::get_available_providers() ) as $provider ) {
 			if ( ! self::is_api_key_externally_managed( $provider ) ) {
 				continue;
@@ -779,12 +782,15 @@ class Settings {
 				continue;
 			}
 
-			$trusted = self::get_trusted_api_base( $provider );
+			$is_constant_key = true;
+			$trusted         = self::get_trusted_api_base( $provider );
 
-			return '' !== $trusted && self::get_url_origin( $trusted ) === self::get_url_origin( $api_base );
+			if ( '' !== $trusted && self::get_url_origin( $trusted ) === self::get_url_origin( $api_base ) ) {
+				return true;
+			}
 		}
 
-		return true;
+		return ! $is_constant_key;
 	}
 
 	/**

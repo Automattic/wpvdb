@@ -7,8 +7,6 @@
 
 namespace WPVDB;
 
-use WordPress\AiClient\AiClient;
-use WordPress\AiClient\ProviderImplementations\OpenAi\OpenAiProvider;
 use WordPress\AiClient\Providers\Http\DTO\ApiKeyRequestAuthentication;
 use WordPress\AiClient\Providers\Http\DTO\Request;
 use WordPress\AiClient\Providers\Http\DTO\RequestOptions;
@@ -225,30 +223,10 @@ class Core {
 			return new \WP_Error( 'wpvdb_api_base_not_allowed', __( 'This API key may not be sent to the configured provider endpoint.', 'wpvdb' ) );
 		}
 
-		// The SDK paths below use APIs of the bundled pre-release php-ai-client.
+		// The transporter below comes from the bundled pre-release php-ai-client.
 		// When WordPress provides its own copy, send the HTTP request directly
-		// instead of mixing library versions or changing core's provider registry.
+		// instead of mixing library versions.
 		$skip_sdk = \wpvdb_is_playground_runtime() || ( defined( 'WPVDB_BUNDLED_AI_CLIENT' ) && ! WPVDB_BUNDLED_AI_CLIENT );
-
-		// Prefer PHP AI Client embeddings when using the default OpenAI endpoint.
-		if ( ! $skip_sdk ) {
-			$ai_client_embedding = self::maybe_get_embedding_via_ai_client( $text, $model, $api_base, $api_key, $custom_options );
-			if ( is_array( $ai_client_embedding ) ) {
-				if ( ! self::is_valid_embedding( $ai_client_embedding ) ) {
-					return new \WP_Error( 'embedding_error', 'AI Client returned an invalid embedding.' );
-				}
-				Cache::set_embedding( $text, $model, $ai_client_embedding );
-				return $ai_client_embedding;
-			} elseif ( is_wp_error( $ai_client_embedding ) ) {
-				Logger::debug(
-					'AI Client embedding failed, falling back to HTTP request.',
-					array(
-						'error' => $ai_client_embedding->get_error_message(),
-						'model' => $model,
-					)
-				);
-			}
-		}
 
 		$extra_headers = array();
 		if ( Providers::is_automattic_ai_proxy_url( $url ) ) {
@@ -440,60 +418,12 @@ class Core {
 		// Get API key.
 		$api_key = Settings::get_api_key_for_provider( $provider_name );
 
-		// Get the API base URL.
-		$api_base = Providers::get_api_base( $provider_name );
+		// Same endpoint the queue and search use, including an approved
+		// WPVDB_*_API_BASE for a wp-config key.
+		$api_base = Settings::get_api_base_for_provider( $provider_name );
 
 		// Call the embedding function.
 		return self::get_embedding( $text, $model_name, $api_base, $api_key );
-	}
-
-	/**
-	 * Attempt to generate embeddings using the PHP AI Client SDK when available.
-	 *
-	 * Uses the OpenAI provider when the API base matches the default OpenAI endpoint.
-	 * Falls back to null when the SDK is unavailable or when a non-default base is configured.
-	 *
-	 * @param string $text           The text to embed.
-	 * @param string $model          The model identifier.
-	 * @param string $api_base       The API base URL.
-	 * @param string $api_key        The API key.
-	 * @param array  $custom_options Custom request options.
-	 * @return array|\WP_Error|null Embedding vector, error, or null to continue with fallback.
-	 */
-	private static function maybe_get_embedding_via_ai_client( $text, $model, $api_base, $api_key, $custom_options = array() ) {
-		if ( ! class_exists( '\WordPress\AiClient\AiClient' ) ) {
-			return null;
-		}
-
-		$normalized_base = untrailingslashit( $api_base );
-		if ( 'https://api.openai.com/v1' !== $normalized_base ) {
-			return null;
-		}
-
-		try {
-			$registry = AiClient::defaultRegistry();
-			$registry->setProviderRequestAuthentication(
-				OpenAiProvider::class,
-				new ApiKeyRequestAuthentication( $api_key )
-			);
-
-			$model_instance = $registry->getProviderModel( OpenAiProvider::class, $model );
-			if ( ! empty( $custom_options ) ) {
-				$config = $model_instance->getConfig();
-				$config->setCustomOptions( $custom_options );
-				$model_instance->setConfig( $config );
-			}
-
-			$vectors = AiClient::generateEmbeddingsResult( $text, $model_instance, $registry )->toVectors();
-
-			if ( empty( $vectors ) || ! isset( $vectors[0] ) || ! is_array( $vectors[0] ) ) {
-				return new \WP_Error( 'embedding_error', __( 'Empty embedding response from AI Client.', 'wpvdb' ) );
-			}
-
-			return $vectors[0];
-		} catch ( \Throwable $e ) {
-			return self::map_embedding_exception( $e );
-		}
 	}
 
 	/**
@@ -543,35 +473,6 @@ class Core {
 			$body[ $key ] = $value;
 		}
 		return $body;
-	}
-
-	/**
-	 * Map SDK exceptions to structured WP_Error codes.
-	 *
-	 * @param \Throwable $e Exception thrown by the SDK.
-	 * @return \WP_Error
-	 */
-	private static function map_embedding_exception( \Throwable $e ) {
-		$code    = $e->getCode();
-		$message = $e->getMessage();
-
-		if ( 401 === $code ) {
-			return new \WP_Error( 'embedding_auth_error', $message );
-		}
-		if ( 403 === $code ) {
-			return new \WP_Error( 'embedding_forbidden', $message );
-		}
-		if ( 404 === $code ) {
-			return new \WP_Error( 'embedding_model_not_found', $message );
-		}
-		if ( 429 === $code ) {
-			return new \WP_Error( 'embedding_rate_limited', $message );
-		}
-		if ( $code >= 500 && $code < 600 ) {
-			return new \WP_Error( 'embedding_provider_error', $message );
-		}
-
-		return new \WP_Error( 'embedding_error', $message );
 	}
 
 	/**

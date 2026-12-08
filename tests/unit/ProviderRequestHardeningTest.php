@@ -130,6 +130,37 @@ namespace WPVDB\Tests\Unit {
 			$this->assertTrue( Settings::is_api_base_allowed_for_key( 'pa-operator-key', 'https://proxy.example.test/v1/' ) );
 		}
 
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_embedding_test_tool_uses_the_approved_endpoint() {
+			define( 'WPVDB_VOYAGE_API_KEY', 'pa-operator-key' );
+			define( 'WPVDB_VOYAGE_API_BASE', 'https://proxy.example.test/v1/' );
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 200 ),
+				'body'     => '{"data":[{"embedding":[0.1,0.2]}]}',
+			);
+
+			$embedding = Core::get_embedding_for_model( 'example text', 'voyage-4-lite', 'voyage' );
+
+			$this->assertSame( array( 0.1, 0.2 ), $embedding );
+			$this->assertStringStartsWith( 'https://proxy.example.test/v1/', $GLOBALS['wpvdb_test_http_requests'][0]['url'] );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_key_shared_by_two_providers_is_allowed_for_both_endpoints() {
+			define( 'WPVDB_OPENAI_API_KEY', 'shared-operator-key' );
+			define( 'WPVDB_VOYAGE_API_KEY', 'shared-operator-key' );
+
+			$this->assertTrue( Settings::is_api_base_allowed_for_key( 'shared-operator-key', Providers::get_api_base( 'openai' ) ) );
+			$this->assertTrue( Settings::is_api_base_allowed_for_key( 'shared-operator-key', Providers::get_api_base( 'voyage' ) ) );
+			$this->assertFalse( Settings::is_api_base_allowed_for_key( 'shared-operator-key', self::FOREIGN_BASE ) );
+		}
+
 		public function test_site_settings_key_keeps_its_configured_endpoint() {
 			update_option( 'wpvdb_settings', array( 'voyage' => array( 'api_base' => 'https://proxy.example.test/v1/' ) ) );
 
