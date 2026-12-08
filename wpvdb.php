@@ -47,21 +47,26 @@ require_once WPVDB_PLUGIN_DIR . 'includes/wpvdb-runtime.php';
  */
 
 // Include the Composer autoloader.
-if ( file_exists( WPVDB_PLUGIN_DIR . 'vendor/autoload.php' ) ) {
-	// WordPress 7.0+ ships its own php-ai-client and registers its autoloader
-	// before plugins load. Composer prepends this plugin's loader, so without
-	// the wrapper below the bundled pre-release copy would shadow core's classes.
-	$wpvdb_core_ai_client = class_exists( 'WordPress\AiClient\AiClient' );
-	$wpvdb_loader         = require_once WPVDB_PLUGIN_DIR . 'vendor/autoload.php';
+// WordPress 7.0+ ships its own php-ai-client and registers its autoloader
+// before plugins load. Composer prepends this plugin's loader, so without
+// the wrapper below the bundled pre-release copy would shadow core's classes.
+$wpvdb_core_ai_client = class_exists( 'WordPress\AiClient\AiClient' );
+$wpvdb_has_vendor     = file_exists( WPVDB_PLUGIN_DIR . 'vendor/autoload.php' );
+
+if ( $wpvdb_has_vendor ) {
+	// Not require_once: Composer's autoload.php returns the same cached loader
+	// on every include, while require_once would return true on a repeat.
+	$wpvdb_loader = require WPVDB_PLUGIN_DIR . 'vendor/autoload.php';
 
 	if ( $wpvdb_core_ai_client && $wpvdb_loader instanceof \Composer\Autoload\ClassLoader ) {
 		$wpvdb_loader->unregister();
 		spl_autoload_register( wpvdb_vendor_autoloader( $wpvdb_loader ), true, true );
 	}
-
-	define( 'WPVDB_BUNDLED_AI_CLIENT', ! $wpvdb_core_ai_client );
-	unset( $wpvdb_core_ai_client, $wpvdb_loader );
 }
+
+// The bundled SDK paths only run when the bundled copy shipped and core has none.
+define( 'WPVDB_BUNDLED_AI_CLIENT', $wpvdb_has_vendor && ! $wpvdb_core_ai_client );
+unset( $wpvdb_core_ai_client, $wpvdb_has_vendor, $wpvdb_loader );
 
 // Initialize Action Scheduler.
 if ( ! wpvdb_is_playground_runtime() && file_exists( WPVDB_PLUGIN_DIR . 'vendor/woocommerce/action-scheduler/action-scheduler.php' ) ) {
