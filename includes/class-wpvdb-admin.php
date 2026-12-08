@@ -2005,7 +2005,8 @@ class Admin {
 		$time_taken = round( $end_time - $start_time, 2 );
 
 		if ( is_wp_error( $embedding ) ) {
-			wp_send_json_error( array( 'message' => $embedding->get_error_message() ) );
+			// Administrators running the test tool get the provider's own detail.
+			wp_send_json_error( array( 'message' => Core::get_error_detail( $embedding ) ) );
 		}
 
 		// Get sample of embedding values (first 5).

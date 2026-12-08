@@ -578,7 +578,8 @@ class WPVDB_Queue {
 			$failures = array();
 		}
 
-		$message = (string) $error->get_error_message();
+		// The notice built from this is for administrators, so include what the provider said.
+		$message = Core::get_error_detail( $error );
 		$message = function_exists( 'mb_substr' ) ? mb_substr( $message, 0, 200 ) : substr( $message, 0, 200 );
 
 		$failures[] = array(

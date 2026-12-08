@@ -52,6 +52,25 @@ namespace {
 		}
 	}
 
+	if ( ! function_exists( 'wp_remote_post' ) ) {
+		function wp_remote_post( $url, $args = array() ) {
+			$GLOBALS['wpvdb_test_http_requests'][] = compact( 'url', 'args' );
+			return isset( $GLOBALS['wpvdb_test_http_response'] ) ? $GLOBALS['wpvdb_test_http_response'] : new \WP_Error( 'http_request_failed', 'no stub' );
+		}
+	}
+
+	if ( ! function_exists( 'wp_remote_retrieve_response_code' ) ) {
+		function wp_remote_retrieve_response_code( $response ) {
+			return is_array( $response ) && isset( $response['response']['code'] ) ? $response['response']['code'] : '';
+		}
+	}
+
+	if ( ! function_exists( 'wp_remote_retrieve_body' ) ) {
+		function wp_remote_retrieve_body( $response ) {
+			return is_array( $response ) && isset( $response['body'] ) ? $response['body'] : '';
+		}
+	}
+
 	if ( ! function_exists( 'register_rest_route' ) ) {
 		function register_rest_route( $route_namespace, $route, $args = array(), $override = false ) {
 			return true;
@@ -100,7 +119,7 @@ namespace WPVDB\Tests\Unit {
 		protected function tearDown(): void {
 			global $_wp_options;
 			$_wp_options = array();
-			unset( $GLOBALS['wpvdb_test_user_caps'], $GLOBALS['wpvdb_test_transients'], $GLOBALS['wpvdb_test_transient_ttls'] );
+			unset( $GLOBALS['wpvdb_test_user_caps'], $GLOBALS['wpvdb_test_transients'], $GLOBALS['wpvdb_test_transient_ttls'], $GLOBALS['wpvdb_test_http_response'], $GLOBALS['wpvdb_test_http_requests'] );
 			$_SERVER = $this->original_server;
 			parent::tearDown();
 		}
@@ -246,6 +265,29 @@ namespace WPVDB\Tests\Unit {
 			REST::register_routes();
 
 			$this->assertNotFalse( has_filter( 'rest_request_after_callbacks', array( REST::class, 'redact_error_response' ) ) );
+		}
+
+		public function test_provider_response_body_stays_out_of_the_embedding_error() {
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 401 ),
+				'body'     => wp_json_encode( array( 'error' => 'Incorrect key for org-example-test' ) ),
+			);
+
+			$error = \WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://provider.example.test/v1/', 'pa-site-key' );
+
+			$this->assertSame( 'embedding_auth_error', $error->get_error_code() );
+			$this->assertStringNotContainsString( 'org-example-test', $error->get_error_message() );
+			$this->assertStringNotContainsString( 'org-example-test', (string) wp_json_encode( $error->get_error_data() ), 'Error data is serialized into REST responses too.' );
+			$this->assertStringContainsString( 'org-example-test', \WPVDB\Core::get_error_detail( $error ), 'Admin tools still get the provider detail.' );
+		}
+
+		public function test_transport_error_does_not_name_the_endpoint_host() {
+			$GLOBALS['wpvdb_test_http_response'] = new \WP_Error( 'http_request_failed', 'cURL error 6: Could not resolve host: internal.example.test' );
+
+			$error = \WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://internal.example.test/v1/', 'pa-site-key' );
+
+			$this->assertSame( 'http_request_failed', $error->get_error_code() );
+			$this->assertStringNotContainsString( 'internal.example.test', $error->get_error_message() );
 		}
 
 		public function test_provider_error_detail_is_redacted_for_non_admins() {
