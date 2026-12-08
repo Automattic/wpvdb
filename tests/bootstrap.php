@@ -199,7 +199,11 @@ if ( ! function_exists( 'get_transient' ) ) {
 
 if ( ! function_exists( 'set_transient' ) ) {
     function set_transient( $transient, $value, $expiration = 0 ) {
-        // Mock implementation - always return true
+        // Stored only when a test opts in by making this global an array.
+        if ( isset( $GLOBALS['wpvdb_test_transients'] ) && is_array( $GLOBALS['wpvdb_test_transients'] ) ) {
+            $GLOBALS['wpvdb_test_transients'][ $transient ]     = $value;
+            $GLOBALS['wpvdb_test_transient_ttls'][ $transient ] = $expiration;
+        }
         return true;
     }
 }

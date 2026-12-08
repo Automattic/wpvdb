@@ -1780,8 +1780,14 @@ class Admin {
 							$('#wpvdb-reembed-post').prop('disabled', false);
 						}
 					},
-					error: function() {
-						statusDiv.html('<p class="wpvdb-error"><?php esc_html_e( 'An unexpected error occurred. Please try again.', 'wpvdb' ); ?></p>');
+					error: function(xhr) {
+						// Error statuses (such as 429 when rate limited) come with a message.
+						var message = xhr && xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message;
+						if (message) {
+							statusDiv.empty().append($('<p class="wpvdb-error"></p>').text(message));
+						} else {
+							statusDiv.html('<p class="wpvdb-error"><?php esc_html_e( 'An unexpected error occurred. Please try again.', 'wpvdb' ); ?></p>');
+						}
 						// Re-enable button
 						$('#wpvdb-reembed-post').prop('disabled', false);
 					}

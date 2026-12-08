@@ -237,14 +237,12 @@ namespace WPVDB\Tests\Unit {
 			$GLOBALS['wpvdb_test_user_caps'] = array( 'edit_posts', 'edit_post' );
 			$_POST['post_id']                = 9;
 
-			$identifier = new \ReflectionMethod( \WPVDB\Security::class, 'get_rate_limit_identifier' );
-			if ( PHP_VERSION_ID < 80100 ) {
-				$identifier->setAccessible( true );
+			// Use up the allowance through the limiter itself, so the test does
+			// not depend on how the count is stored.
+			for ( $i = 0; $i < 1000 && ! is_wp_error( \WPVDB\Security::check_rate_limit( 'reembed' ) ); $i++ ) {
+				continue;
 			}
-			$GLOBALS['wpvdb_test_transients'][ \WPVDB\Security::RATE_LIMIT_PREFIX . 'reembed_' . $identifier->invoke( null ) ] = array(
-				'count' => 9999,
-				'start' => time(),
-			);
+			$this->assertLessThan( 1000, $i, 'The limiter never refused a request.' );
 
 			$response = $this->run_ajax( array( new Admin(), 'ajax_reembed_post' ) );
 
