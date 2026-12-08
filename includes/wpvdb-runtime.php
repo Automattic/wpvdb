@@ -110,23 +110,42 @@ add_filter(
 	2
 );
 
-if ( ! function_exists( 'wpvdb_vendor_autoloader' ) ) {
+if ( ! function_exists( 'wpvdb_load_vendor_autoloader' ) ) {
 	/**
-	 * Wrap the plugin's Composer class loader so it never serves php-ai-client classes.
+	 * Load the plugin's Composer autoloader unless another php-ai-client is available.
 	 *
-	 * Used when WordPress provides its own php-ai-client (7.0+). Every other
-	 * namespace is still resolved by the plugin's loader.
+	 * Composer registers its loader with prepend, so the bundled pre-release
+	 * php-ai-client would shadow the copy WordPress 7.0+ ships. The loader is
+	 * unregistered before probing, so the bundled copy can't answer the probe
+	 * itself. When another copy is available, the loader stays off: the plugin
+	 * requires its own classes directly, Action Scheduler loads itself, and the
+	 * Composer packages are only used by the bundled SDK paths, which
+	 * Core::get_embedding() skips in that case.
 	 *
-	 * @param object $loader Composer ClassLoader, or anything with a loadClass() method.
-	 * @return callable Autoloader for spl_autoload_register().
+	 * @param string   $autoload_file Path to vendor/autoload.php.
+	 * @param callable $has_ai_client Returns whether php-ai-client is loadable without this plugin's loader.
+	 * @return bool Whether the bundled php-ai-client is in use.
 	 */
-	function wpvdb_vendor_autoloader( $loader ) {
-		return static function ( $class_name ) use ( $loader ) {
-			if ( 0 === strncmp( $class_name, 'WordPress\\AiClient\\', 19 ) ) {
-				return;
-			}
+	function wpvdb_load_vendor_autoloader( $autoload_file, $has_ai_client ) {
+		if ( ! file_exists( $autoload_file ) ) {
+			return false;
+		}
 
-			$loader->loadClass( $class_name );
-		};
+		// Not require_once: Composer's autoload.php returns the same cached
+		// loader on every include, while require_once returns true on a repeat.
+		$loader = require $autoload_file;
+
+		if ( ! $loader instanceof \Composer\Autoload\ClassLoader ) {
+			return true;
+		}
+
+		$loader->unregister();
+
+		if ( $has_ai_client() ) {
+			return false;
+		}
+
+		$loader->register( true );
+		return true;
 	}
 }
