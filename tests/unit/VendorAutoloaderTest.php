@@ -72,6 +72,33 @@ class VendorAutoloaderTest extends TestCase {
 		$this->assertFalse( $this->fixture_loader_is_registered() );
 	}
 
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_non_composer_autoload_file_still_defers_to_core() {
+		$this->assertFalse( \wpvdb_load_vendor_autoloader( __DIR__ . '/../fixtures/vendor-autoload/not-a-loader.php', '__return_true' ) );
+	}
+
+	/**
+	 * The harness's own loader serves the plugin's bundled copy, which must
+	 * not be mistaken for core's.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_plugins_own_bundled_copy_is_not_another_client() {
+		$this->assertFalse( \wpvdb_has_other_ai_client( dirname( __DIR__, 2 ) . '/vendor' ) );
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_copy_outside_the_plugins_vendor_is_another_client() {
+		$this->assertTrue( \wpvdb_has_other_ai_client( __DIR__ . '/../fixtures/vendor-autoload' ) );
+	}
+
 	public function test_missing_vendor_dir_means_no_bundled_client() {
 		$this->assertFalse( \wpvdb_load_vendor_autoloader( __DIR__ . '/../fixtures/does-not-exist/autoload.php', '__return_false' ) );
 	}

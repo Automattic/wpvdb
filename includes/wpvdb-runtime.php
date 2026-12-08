@@ -136,7 +136,7 @@ if ( ! function_exists( 'wpvdb_load_vendor_autoloader' ) ) {
 		$loader = require $autoload_file;
 
 		if ( ! $loader instanceof \Composer\Autoload\ClassLoader ) {
-			return true;
+			return ! $has_ai_client();
 		}
 
 		$loader->unregister();
@@ -147,5 +147,35 @@ if ( ! function_exists( 'wpvdb_load_vendor_autoloader' ) ) {
 
 		$loader->register( true );
 		return true;
+	}
+}
+
+if ( ! function_exists( 'wpvdb_has_other_ai_client' ) ) {
+	/**
+	 * Whether a php-ai-client other than this plugin's bundled copy is loadable.
+	 *
+	 * The bundled copy may already be loaded when something else served it
+	 * before this plugin's loader was unregistered (a test harness, or code
+	 * that included vendor/autoload.php early), so a bare class_exists() would
+	 * mistake it for core's.
+	 *
+	 * @param string $vendor_dir This plugin's vendor directory.
+	 * @return bool
+	 */
+	function wpvdb_has_other_ai_client( $vendor_dir ) {
+		$class_name = 'WordPress\\AiClient\\AiClient';
+
+		if ( ! class_exists( $class_name ) ) {
+			return false;
+		}
+
+		$class_file = realpath( (string) ( new \ReflectionClass( $class_name ) )->getFileName() );
+		$vendor_dir = realpath( $vendor_dir );
+
+		if ( false === $class_file || false === $vendor_dir ) {
+			return true;
+		}
+
+		return 0 !== strpos( $class_file, rtrim( $vendor_dir, '/\\' ) . DIRECTORY_SEPARATOR );
 	}
 }

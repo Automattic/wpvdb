@@ -53,7 +53,7 @@ define(
 	wpvdb_load_vendor_autoloader(
 		WPVDB_PLUGIN_DIR . 'vendor/autoload.php',
 		static function () {
-			return class_exists( 'WordPress\\AiClient\\AiClient' );
+			return wpvdb_has_other_ai_client( WPVDB_PLUGIN_DIR . 'vendor' );
 		}
 	)
 );
