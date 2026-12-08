@@ -287,7 +287,7 @@ class Core {
 
 			$response = wp_remote_post( $url, $args );
 			if ( is_wp_error( $response ) ) {
-				return self::provider_error( $response->get_error_code(), __( 'Failed to get embedding: the provider could not be reached.', 'wpvdb' ), $response->get_error_message() );
+				return self::provider_error( $response->get_error_code(), __( 'Failed to get embedding: the provider could not be reached.', 'wpvdb' ), $response->get_error_message(), 0, $api_key );
 			}
 			$code = wp_remote_retrieve_response_code( $response );
 			$data = json_decode( wp_remote_retrieve_body( $response ), true );
@@ -312,7 +312,8 @@ class Core {
 				/* translators: %d: HTTP status code returned by the embedding provider. */
 				sprintf( __( 'Failed to get embedding: the provider returned HTTP %d.', 'wpvdb' ), $status_code ),
 				$code . ' ' . ( is_string( $data ) ? $data : wp_json_encode( $data ) ),
-				$status_code
+				$status_code,
+				$api_key
 			);
 		}
 
@@ -321,7 +322,7 @@ class Core {
 			// signal but still try the embeddings array first since Ray Serve has
 			// returned successful payloads without a status field in the past.
 			if ( isset( $data['status'] ) && 'ok' !== $data['status'] ) {
-				return self::provider_error( 'embedding_error', __( 'Failed to get embedding: the provider reported an error.', 'wpvdb' ), 'Nomic upstream returned status: ' . wp_json_encode( $data['status'] ) );
+				return self::provider_error( 'embedding_error', __( 'Failed to get embedding: the provider reported an error.', 'wpvdb' ), 'Nomic upstream returned status: ' . wp_json_encode( $data['status'] ), 0, $api_key );
 			}
 			if ( ! isset( $data['embeddings'][0] ) || ! is_array( $data['embeddings'][0] ) ) {
 				return new \WP_Error( 'embedding_error', 'Invalid native Nomic embedding response structure.' );
@@ -566,10 +567,18 @@ class Core {
 	 * @param string     $message Message written by the plugin.
 	 * @param string     $detail  Provider or transport detail.
 	 * @param int        $status  HTTP status from the provider, 0 when there is none.
+	 * @param string     $api_key Key the request was sent with, removed from the detail.
 	 * @return \WP_Error
 	 */
-	private static function provider_error( $code, $message, $detail, $status = 0 ) {
+	private static function provider_error( $code, $message, $detail, $status = 0, $api_key = '' ) {
 		$detail = is_string( $detail ) ? $detail : '';
+
+		// A provider can repeat the key it was sent in its answer. Keep it out
+		// of the log and the admin notice.
+		if ( is_string( $api_key ) && strlen( $api_key ) >= 8 ) {
+			$detail = str_replace( array( $api_key, trim( (string) wp_json_encode( $api_key ), '"' ) ), '[redacted]', $detail );
+		}
+
 		$detail = function_exists( 'mb_substr' ) ? mb_substr( $detail, 0, 1000 ) : substr( $detail, 0, 1000 );
 		$error  = new \WP_Error( $code, $message );
 

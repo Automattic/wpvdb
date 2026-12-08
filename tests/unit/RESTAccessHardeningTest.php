@@ -300,6 +300,28 @@ namespace WPVDB\Tests\Unit {
 			$this->assertStringContainsString( 'org-example-test', (string) $logged, 'With the detail out of the error message, this entry is the only record of what the provider said.' );
 		}
 
+		public function test_key_repeated_by_the_provider_is_removed_from_the_detail() {
+			$pending = new \ReflectionProperty( \WPVDB\Logger::class, 'pending_entries' );
+			if ( PHP_VERSION_ID < 80100 ) {
+				$pending->setAccessible( true );
+			}
+			$pending->setValue( null, array() );
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 401 ),
+				'body'     => wp_json_encode( array( 'error' => 'Incorrect API key provided: pa-site/key+123. Check org-example-test.' ) ),
+			);
+
+			$error  = \WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://provider.example.test/v1/', 'pa-site/key+123' );
+			$detail = \WPVDB\Core::get_error_detail( $error );
+			$logged = (string) wp_json_encode( $pending->getValue() );
+			$pending->setValue( null, array() );
+
+			$this->assertStringContainsString( 'org-example-test', $detail, 'The rest of the detail is kept.' );
+			foreach ( array( $detail, $logged ) as $output ) {
+				$this->assertStringNotContainsString( 'key+123', $output );
+			}
+		}
+
 		public function test_transport_error_does_not_name_the_endpoint_host() {
 			$GLOBALS['wpvdb_test_http_response'] = new \WP_Error( 'http_request_failed', 'cURL error 6: Could not resolve host: internal.example.test' );
 
