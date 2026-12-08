@@ -285,7 +285,31 @@ namespace WPVDB\Tests\Unit {
 
 			$this->assertSame( 2, $removed );
 			$this->assertSame( array( 3, 4 ), $GLOBALS['wpdb']->deleted_doc_ids, 'Opted-in post 6 keeps its rows.' );
-			$this->assertStringContainsString( "p.post_type IN ('internal_log')", $GLOBALS['wpdb']->queries[0], 'Only registered, non-viewable post types are candidates by type.' );
+			$this->assertStringContainsString( "OR p.post_type IN ('internal_log')", $GLOBALS['wpdb']->queries[0], 'Only registered, non-viewable post types are candidates by type.' );
+		}
+
+		public function test_maintenance_purge_only_considers_registered_post_types() {
+			Maintenance::cleanup_non_indexable_embeddings();
+
+			$this->assertStringContainsString(
+				"AND p.post_type IN ('post', 'page', 'internal_log') AND ( p.post_status <> 'publish'",
+				$GLOBALS['wpdb']->queries[0],
+				'A draft of a post type whose plugin is inactive must not be a candidate.'
+			);
+		}
+
+		public function test_maintenance_purge_never_reads_more_posts_than_the_run_allows() {
+			$GLOBALS['wpvdb_test_posts'][3] = new \WP_Post( (object) array( 'ID' => 3 ) );
+			$GLOBALS['wpvdb_test_posts'][4] = new \WP_Post( (object) array( 'ID' => 4 ) );
+			$GLOBALS['wpvdb_test_posts'][5] = new \WP_Post( (object) array( 'ID' => 5 ) );
+			$GLOBALS['wpdb']->doc_id_pages  = array( array( '3', '4' ), array( '5' ) );
+
+			Maintenance::cleanup_non_indexable_embeddings( 3, 2 );
+
+			$this->assertStringEndsWith( 'LIMIT 2', trim( $GLOBALS['wpdb']->queries[0] ) );
+			$this->assertStringEndsWith( 'LIMIT 1', trim( $GLOBALS['wpdb']->queries[1] ), 'One post was left in the allowance, so one is read.' );
+			$this->assertCount( 2, $GLOBALS['wpdb']->queries );
+			$this->assertSame( 5, get_option( Maintenance::NON_INDEXABLE_PURGE_CURSOR ), 'The next run continues after the last post checked.' );
 		}
 
 		public function test_maintenance_purge_resumes_where_the_previous_run_stopped() {

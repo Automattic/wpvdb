@@ -274,11 +274,10 @@ class Maintenance {
 	/**
 	 * Remove embeddings whose post is no longer indexable.
 	 *
-	 * Candidates are posts that are unpublished, password protected or of a
-	 * registered post type that is not viewable, read in doc_id order. Each one
-	 * is confirmed with
-	 * Indexability::is_indexable(), so posts opted in through the
-	 * `wpvdb_is_post_indexable` filter keep their rows.
+	 * Candidates are posts of a registered post type that are unpublished,
+	 * password protected or of a type that is not viewable, read in doc_id
+	 * order. Each one is confirmed with Indexability::is_indexable(), so posts
+	 * opted in through the `wpvdb_is_post_indexable` filter keep their rows.
 	 *
 	 * Each run checks at most `$max_docs` candidates and stores where it
 	 * stopped, so the next run continues from there instead of rechecking the
@@ -298,26 +297,36 @@ class Maintenance {
 		$removed    = 0;
 		$finished   = false;
 
-		// Only registered post types that aren't viewable. A type that is not
-		// registered right now (its plugin may be temporarily inactive) is left
-		// alone, so its embeddings survive until the plugin is back.
-		$hidden_types = array();
-		foreach ( get_post_types() as $post_type ) {
+		// Only registered post types. A type that is not registered right now
+		// (its plugin may be temporarily inactive) is left alone whatever the
+		// status of its posts, so its embeddings survive until the plugin is
+		// back and can say which of them it wants indexed.
+		$registered_types = array_values( get_post_types() );
+		$hidden_types     = array();
+		foreach ( $registered_types as $post_type ) {
 			if ( ! is_post_type_viewable( $post_type ) ) {
 				$hidden_types[] = $post_type;
 			}
 		}
-		$type_clause = empty( $hidden_types ) ? '' : ' OR p.post_type IN (' . implode( ', ', array_fill( 0, count( $hidden_types ), '%s' ) ) . ')';
+
+		if ( empty( $registered_types ) ) {
+			return 0;
+		}
+
+		$registered_clause = 'p.post_type IN (' . implode( ', ', array_fill( 0, count( $registered_types ), '%s' ) ) . ')';
+		$type_clause       = empty( $hidden_types ) ? '' : ' OR p.post_type IN (' . implode( ', ', array_fill( 0, count( $hidden_types ), '%s' ) ) . ')';
 
 		while ( $checked < $max_docs ) {
-			$params = array_merge( array( $last_id ), $hidden_types, array( $page_size ) );
+			// Never read more than the run has left to check.
+			$limit  = min( $page_size, $max_docs - $checked );
+			$params = array_merge( array( $last_id ), $registered_types, $hidden_types, array( $limit ) );
 
-			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Table names cannot be placeholders; the post type list adds its own placeholders; maintenance reads must not be cached.
+			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Table names cannot be placeholders; the post type lists add their own placeholders; maintenance reads must not be cached.
 			$doc_ids = $wpdb->get_col(
 				$wpdb->prepare(
 					"SELECT DISTINCT e.doc_id FROM {$table_name} e
 					INNER JOIN {$wpdb->posts} p ON p.ID = e.doc_id
-					WHERE e.doc_id > %d AND ( p.post_status <> 'publish' OR p.post_password <> ''{$type_clause} )
+					WHERE e.doc_id > %d AND {$registered_clause} AND ( p.post_status <> 'publish' OR p.post_password <> ''{$type_clause} )
 					ORDER BY e.doc_id ASC
 					LIMIT %d",
 					...$params
@@ -342,7 +351,7 @@ class Maintenance {
 				}
 			}
 
-			if ( count( $doc_ids ) < $page_size ) {
+			if ( count( $doc_ids ) < $limit ) {
 				$finished = true;
 				break;
 			}
