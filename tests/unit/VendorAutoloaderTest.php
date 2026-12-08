@@ -99,6 +99,31 @@ class VendorAutoloaderTest extends TestCase {
 		$this->assertTrue( \wpvdb_has_other_ai_client( __DIR__ . '/../fixtures/vendor-autoload' ) );
 	}
 
+	/**
+	 * WP Cloud plugin directories can be symlinks, so the probe compares real paths.
+	 *
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_bundled_copy_is_recognized_through_a_symlinked_vendor_path() {
+		$link = sys_get_temp_dir() . '/wpvdb-vendor-link-' . getmypid();
+		symlink( dirname( __DIR__, 2 ) . '/vendor', $link );
+
+		try {
+			$this->assertFalse( \wpvdb_has_other_ai_client( $link ) );
+		} finally {
+			unlink( $link );
+		}
+	}
+
+	/**
+	 * @runInSeparateProcess
+	 * @preserveGlobalState disabled
+	 */
+	public function test_unresolvable_vendor_path_counts_as_another_client() {
+		$this->assertTrue( \wpvdb_has_other_ai_client( __DIR__ . '/../fixtures/does-not-exist' ) );
+	}
+
 	public function test_missing_vendor_dir_means_no_bundled_client() {
 		$this->assertFalse( \wpvdb_load_vendor_autoloader( __DIR__ . '/../fixtures/does-not-exist/autoload.php', '__return_false' ) );
 	}
