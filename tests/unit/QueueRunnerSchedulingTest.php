@@ -133,17 +133,66 @@ namespace WPVDB\Tests\Unit {
 		 * @runInSeparateProcess
 		 * @preserveGlobalState disabled
 		 */
-		public function test_cleanup_keeps_running_until_nothing_is_left() {
+		public function test_deactivation_cancels_more_actions_than_one_pass_handles() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 1200 );
+
+			Plugin::get_instance()->deactivate();
+
+			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'pending' ) );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_cleanup_is_only_marked_done_after_a_second_clean_check_later() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 0 );
+			$plugin = Plugin::get_instance();
+
+			$plugin->maybe_unschedule_legacy_queue_runner();
+			$first_clean = get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION );
+			$this->assertIsInt( $first_clean, 'One clean check only starts the confirmation.' );
+
+			$plugin->maybe_unschedule_legacy_queue_runner();
+			$this->assertSame( $first_clean, get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ), 'A second check right away is too early to confirm.' );
+
+			update_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION, time() - Plugin::LEGACY_RUNNER_CONFIRM_DELAY - 1 );
+			$plugin->maybe_unschedule_legacy_queue_runner();
+			$this->assertSame( 'done', get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ) );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_action_that_reappears_restarts_the_confirmation() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 1 );
+			update_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION, time() - Plugin::LEGACY_RUNNER_CONFIRM_DELAY - 1 );
+
+			Plugin::get_instance()->maybe_unschedule_legacy_queue_runner();
+
+			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'pending' ) );
+			$this->assertSame( 0, get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ), 'Cancelling something means the site was not clean yet.' );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_running_instance_keeps_the_cleanup_going() {
 			$this->load_plugin_classes();
 			\wpvdb_test_load_action_scheduler_stubs();
 			$this->seed_actions( 1, 'in-progress' );
 
 			Plugin::get_instance()->maybe_unschedule_legacy_queue_runner();
-			$this->assertFalse( get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ), 'A running instance reschedules itself, so the cleanup must run again.' );
 
-			$GLOBALS['wpvdb_test_as_actions'][2]['status'] = 'complete';
-			Plugin::get_instance()->maybe_unschedule_legacy_queue_runner();
-			$this->assertSame( 1, get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ) );
+			$this->assertFalse( get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ), 'A running instance schedules its next occurrence when it finishes.' );
 		}
 	}
 }

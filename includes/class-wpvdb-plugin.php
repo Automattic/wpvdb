@@ -24,9 +24,18 @@ class Plugin {
 	const LEGACY_RUNNER_GROUP = 'action-scheduler';
 
 	/**
-	 * Option set once no legacy queue-runner actions are left.
+	 * Option that tracks the legacy queue-runner cleanup: the time of the
+	 * first clean check, then 'done' once a later check confirms it.
 	 */
 	const LEGACY_RUNNER_CLEANED_OPTION = 'wpvdb_legacy_queue_runner_cleaned';
+
+	/**
+	 * Seconds a clean result has to hold before the cleanup stops for good.
+	 *
+	 * A runner that is finishing an action can schedule its next occurrence
+	 * just after a check found nothing, so a single clean check isn't proof.
+	 */
+	const LEGACY_RUNNER_CONFIRM_DELAY = 600;
 
 	/**
 	 * Plugin instance
@@ -344,17 +353,18 @@ class Plugin {
 	 * runner untouched.
 	 *
 	 * @param int $max_actions Upper bound on actions cancelled in this call.
+	 * @param int $cancelled   Set to the number of actions this call cancelled.
 	 * @return bool True when none are left, pending or running.
 	 */
-	public function unschedule_legacy_queue_runner( $max_actions = 500 ) {
+	public function unschedule_legacy_queue_runner( $max_actions = 500, &$cancelled = 0 ) {
+		$cancelled = 0;
+
 		if ( ! function_exists( 'as_unschedule_action' ) || ! function_exists( 'as_has_scheduled_action' ) ) {
 			return true;
 		}
 
-		for ( $i = 0; $i < $max_actions; $i++ ) {
-			if ( ! as_unschedule_action( self::LEGACY_RUNNER_HOOK, array(), self::LEGACY_RUNNER_GROUP ) ) {
-				break;
-			}
+		while ( $cancelled < $max_actions && as_unschedule_action( self::LEGACY_RUNNER_HOOK, array(), self::LEGACY_RUNNER_GROUP ) ) {
+			++$cancelled;
 		}
 
 		// A running instance schedules its next occurrence when it finishes,
@@ -365,14 +375,17 @@ class Plugin {
 	/**
 	 * Clean up legacy queue-runner actions until none are left.
 	 *
-	 * Runs on admin and cron requests (front-end visitors never pay for it)
-	 * and stops for good once a check finds nothing, whatever the stored
-	 * plugin version.
+	 * Runs on admin and cron requests (front-end visitors never pay for it),
+	 * whatever the stored plugin version. It stops for good once two checks at
+	 * least LEGACY_RUNNER_CONFIRM_DELAY apart both cancelled nothing and found
+	 * nothing pending or running.
 	 *
 	 * @return void
 	 */
 	public function maybe_unschedule_legacy_queue_runner() {
-		if ( get_option( self::LEGACY_RUNNER_CLEANED_OPTION ) ) {
+		$state = get_option( self::LEGACY_RUNNER_CLEANED_OPTION );
+
+		if ( 'done' === $state ) {
 			return;
 		}
 
@@ -380,8 +393,23 @@ class Plugin {
 			return;
 		}
 
-		if ( $this->unschedule_legacy_queue_runner() ) {
-			update_option( self::LEGACY_RUNNER_CLEANED_OPTION, 1 );
+		$cancelled = 0;
+		$is_clean  = $this->unschedule_legacy_queue_runner( 500, $cancelled );
+
+		if ( ! $is_clean || $cancelled > 0 ) {
+			// Start the confirmation over.
+			if ( $state ) {
+				update_option( self::LEGACY_RUNNER_CLEANED_OPTION, 0 );
+			}
+			return;
+		}
+
+		$first_clean = is_numeric( $state ) ? (int) $state : 0;
+
+		if ( $first_clean <= 0 ) {
+			update_option( self::LEGACY_RUNNER_CLEANED_OPTION, time() );
+		} elseif ( time() - $first_clean >= self::LEGACY_RUNNER_CONFIRM_DELAY ) {
+			update_option( self::LEGACY_RUNNER_CLEANED_OPTION, 'done' );
 		}
 	}
 
@@ -414,7 +442,14 @@ class Plugin {
 	 * Plugin deactivation routine
 	 */
 	public function deactivate() {
-		$this->unschedule_legacy_queue_runner( 5000 );
+		// Nothing cleans up after deactivation, so keep going until none are
+		// left, a pass cancels nothing, or the time budget runs out.
+		$deadline = time() + 20;
+
+		do {
+			$cancelled = 0;
+			$is_clean  = $this->unschedule_legacy_queue_runner( 1000, $cancelled );
+		} while ( ! $is_clean && $cancelled > 0 && time() < $deadline );
 	}
 
 	/**
