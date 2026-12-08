@@ -573,7 +573,9 @@ class Core {
 		$detail = function_exists( 'mb_substr' ) ? mb_substr( $detail, 0, 1000 ) : substr( $detail, 0, 1000 );
 		$error  = new \WP_Error( $code, $message );
 
-		Logger::warning(
+		// Error level: lower levels are dropped unless the log level is raised,
+		// and this is the only place the provider's detail gets logged.
+		Logger::error(
 			'Embedding provider error',
 			array(
 				'code'   => $code,

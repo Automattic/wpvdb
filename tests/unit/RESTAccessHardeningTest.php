@@ -281,6 +281,25 @@ namespace WPVDB\Tests\Unit {
 			$this->assertStringContainsString( 'org-example-test', \WPVDB\Core::get_error_detail( $error ), 'Admin tools still get the provider detail.' );
 		}
 
+		public function test_provider_detail_is_logged_at_the_default_log_level() {
+			$pending = new \ReflectionProperty( \WPVDB\Logger::class, 'pending_entries' );
+			if ( PHP_VERSION_ID < 80100 ) {
+				$pending->setAccessible( true );
+			}
+			$pending->setValue( null, array() );
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 401 ),
+				'body'     => wp_json_encode( array( 'error' => 'Incorrect key for org-example-test' ) ),
+			);
+
+			\WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://provider.example.test/v1/', 'pa-site-key' );
+
+			$logged = wp_json_encode( $pending->getValue() );
+			$pending->setValue( null, array() );
+
+			$this->assertStringContainsString( 'org-example-test', (string) $logged, 'With the detail out of the error message, this entry is the only record of what the provider said.' );
+		}
+
 		public function test_transport_error_does_not_name_the_endpoint_host() {
 			$GLOBALS['wpvdb_test_http_response'] = new \WP_Error( 'http_request_failed', 'cURL error 6: Could not resolve host: internal.example.test' );
 
