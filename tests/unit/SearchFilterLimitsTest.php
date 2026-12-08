@@ -350,6 +350,24 @@ namespace WPVDB\Tests\Unit {
 			}
 		}
 
+		public function test_resolved_term_limit_applies_to_plain_term_lists_too() {
+			$lower_limit = static function ( $limits ) {
+				$limits['max_tax_resolved_terms'] = 1;
+				return $limits;
+			};
+			add_filter( 'wpvdb_search_filter_limits', $lower_limit );
+
+			try {
+				$one = Search::validate_request_filters( array( 'tax_query' => array( $this->tag_ids_clause( array( 7 ) ) ) ) );
+
+				$this->assertIsArray( $one );
+				$this->assertSame( 0, $GLOBALS['wpvdb_test_term_lookups'], 'A list within the limit needs no lookup.' );
+				$this->assert_rejected( array( 'tax_query' => array( $this->tag_ids_clause( array( 7, 8 ) ) ) ) );
+			} finally {
+				remove_filter( 'wpvdb_search_filter_limits', $lower_limit );
+			}
+		}
+
 		public function test_child_terms_shared_by_two_requested_terms_count_once() {
 			$GLOBALS['wpvdb_test_term_children'][5] = range( 1000, 1300 );
 			$GLOBALS['wpvdb_test_term_children'][6] = range( 1000, 1300 );

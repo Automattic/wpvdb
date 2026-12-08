@@ -807,8 +807,8 @@ class Search {
 	 * Check how many terms the clauses of a validated group expand to.
 	 *
 	 * Only clauses that pull in child terms, or look terms up by name (several
-	 * terms can share one), can grow past what the request listed, so only
-	 * those are resolved.
+	 * terms can share one), can grow past what the request listed. Other
+	 * clauses are resolved only when the list itself is over the limit.
 	 *
 	 * @param array $group Clean group from clean_tax_group().
 	 * @param int   $limit Most terms a clause may expand to.
@@ -833,7 +833,7 @@ class Search {
 			$uses_terms = ! in_array( $child['operator'], array( 'EXISTS', 'NOT EXISTS' ), true ) && ! empty( $child['terms'] );
 			$can_grow   = 'name' === $child['field'] || ( $child['include_children'] && is_taxonomy_hierarchical( $child['taxonomy'] ) );
 
-			if ( ! $uses_terms || ! $can_grow ) {
+			if ( ! $uses_terms || ( ! $can_grow && count( $child['terms'] ) <= $limit ) ) {
 				continue;
 			}
 
