@@ -122,9 +122,6 @@ class Admin {
 		// Add post meta boxes.
 		add_action( 'add_meta_boxes', array( $this, 'register_meta_boxes' ) );
 
-		// Register post meta fields.
-		add_action( 'init', array( $this, 'register_post_meta' ) );
-
 		// Add post columns.
 		add_action( 'admin_init', array( $this, 'register_post_columns' ) );
 
@@ -1579,10 +1576,11 @@ class Admin {
 
 		$posts = array();
 		foreach ( $post_ids as $post_id ) {
-			$title   = get_the_title( $post_id );
+			// Plain text: the progress UI renders it with .text().
+			$title   = html_entity_decode( wp_strip_all_tags( (string) get_the_title( $post_id ) ), ENT_QUOTES, 'UTF-8' );
 			$posts[] = array(
 				'id'    => $post_id,
-				'title' => is_string( $title ) ? $title : sprintf( __( 'Post %d', 'wpvdb' ), $post_id ),
+				'title' => '' !== $title ? $title : sprintf( __( 'Post %d', 'wpvdb' ), $post_id ),
 			);
 		}
 
@@ -1692,10 +1690,11 @@ class Admin {
 	 */
 	public function render_embedding_meta_box( $post ) {
 		// Check if post has embeddings.
-		$is_embedded    = get_post_meta( $post->ID, '_wpvdb_embedded', true );
-		$chunks_count   = get_post_meta( $post->ID, '_wpvdb_chunks_count', true );
-		$embedded_date  = get_post_meta( $post->ID, '_wpvdb_embedded_date', true );
-		$embedded_model = get_post_meta( $post->ID, '_wpvdb_embedded_model', true );
+		$status         = self::get_post_embedding_status( $post->ID );
+		$is_embedded    = $status['isEmbedded'];
+		$chunks_count   = $status['chunksCount'];
+		$embedded_date  = $status['embeddedDate'];
+		$embedded_model = $status['embeddedModel'];
 
 		wp_nonce_field( 'wpvdb_post_meta_box', 'wpvdb_post_meta_box_nonce' );
 
@@ -1706,19 +1705,19 @@ class Admin {
 					<span class="wpvdb-status-label"><?php esc_html_e( 'Embedding', 'wpvdb' ); ?></span>
 					<span class="wpvdb-status-value">
 						<span class="wpvdb-status-dot embedded"></span>
-						<span class="wpvdb-status-text"><?php printf( esc_html__( 'Embedded (%s chunks)', 'wpvdb' ), $chunks_count ); ?></span>
+						<span class="wpvdb-status-text"><?php printf( esc_html__( 'Embedded (%s chunks)', 'wpvdb' ), esc_html( number_format_i18n( $chunks_count ) ) ); ?></span>
 					</span>
 				</div>
 
 				<?php if ( $embedded_model ) : ?>
 				<div class="wpvdb-embedding-model">
-					<small><?php printf( esc_html__( 'Model: %s', 'wpvdb' ), $embedded_model ); ?></small>
+					<small><?php printf( esc_html__( 'Model: %s', 'wpvdb' ), esc_html( $embedded_model ) ); ?></small>
 				</div>
 				<?php endif; ?>
 
 				<?php if ( $embedded_date ) : ?>
 				<div class="wpvdb-embedding-date">
-					<small><?php printf( esc_html__( 'Generated: %s', 'wpvdb' ), date_i18n( get_option( 'date_format' ), strtotime( $embedded_date ) ) ); ?></small>
+					<small><?php printf( esc_html__( 'Generated: %s', 'wpvdb' ), esc_html( date_i18n( get_option( 'date_format' ), strtotime( $embedded_date ) ) ) ); ?></small>
 				</div>
 				<?php endif; ?>
 
@@ -2270,69 +2269,28 @@ class Admin {
 	}
 
 	/**
-	 * Register post meta for the block editor
+	 * Read the embedding status the queue stores on a post, coerced to strict types.
+	 *
+	 * The `_wpvdb_*` keys are written by the embedding pipeline and are not
+	 * registered for REST. The block editor receives this status as inline
+	 * script data.
+	 *
+	 * @param int $post_id Post ID.
+	 * @return array{isEmbedded: bool, chunksCount: int, embeddedDate: string, embeddedModel: string}
 	 */
-	public function register_post_meta() {
-		// Define the post types that support embeddings.
-		$post_types = Settings::get_auto_embed_post_types();
-		if ( empty( $post_types ) ) {
-			$post_types = array( 'post', 'page' );
-		}
+	public static function get_post_embedding_status( $post_id ) {
+		$post_id = absint( $post_id );
+		$date    = get_post_meta( $post_id, '_wpvdb_embedded_date', true );
+		$date_ts = is_string( $date ) && '' !== $date ? strtotime( $date ) : false;
+		$model   = get_post_meta( $post_id, '_wpvdb_embedded_model', true );
+		$model   = is_string( $model ) ? substr( sanitize_text_field( $model ), 0, 100 ) : '';
 
-		// Register meta fields for each supported post type.
-		foreach ( $post_types as $post_type ) {
-			register_post_meta(
-				$post_type,
-				'_wpvdb_embedded',
-				array(
-					'show_in_rest'  => true,
-					'single'        => true,
-					'type'          => 'boolean',
-					'auth_callback' => function () {
-						return current_user_can( 'edit_posts' );
-					},
-				)
-			);
-
-			register_post_meta(
-				$post_type,
-				'_wpvdb_chunks_count',
-				array(
-					'show_in_rest'  => true,
-					'single'        => true,
-					'type'          => 'integer',
-					'auth_callback' => function () {
-						return current_user_can( 'edit_posts' );
-					},
-				)
-			);
-
-			register_post_meta(
-				$post_type,
-				'_wpvdb_embedded_date',
-				array(
-					'show_in_rest'  => true,
-					'single'        => true,
-					'type'          => 'string',
-					'auth_callback' => function () {
-						return current_user_can( 'edit_posts' );
-					},
-				)
-			);
-
-			register_post_meta(
-				$post_type,
-				'_wpvdb_embedded_model',
-				array(
-					'show_in_rest'  => true,
-					'single'        => true,
-					'type'          => 'string',
-					'auth_callback' => function () {
-						return current_user_can( 'edit_posts' );
-					},
-				)
-			);
-		}
+		return array(
+			'isEmbedded'    => (bool) get_post_meta( $post_id, '_wpvdb_embedded', true ),
+			'chunksCount'   => absint( get_post_meta( $post_id, '_wpvdb_chunks_count', true ) ),
+			'embeddedDate'  => false !== $date_ts ? gmdate( 'Y-m-d H:i:s', $date_ts ) : '',
+			'embeddedModel' => $model,
+		);
 	}
 
 	/**
@@ -2347,9 +2305,19 @@ class Admin {
 		wp_enqueue_script(
 			'wpvdb-editor-row',
 			WPVDB_PLUGIN_URL . 'assets/js/editor.js',
-			array( 'wp-plugins', 'wp-edit-post', 'wp-element', 'wp-components', 'wp-data', 'wp-i18n' ),
+			array( 'wp-plugins', 'wp-edit-post', 'wp-element', 'wp-components', 'wp-data', 'wp-i18n', 'wp-api-fetch' ),
 			WPVDB_VERSION,
 			true
+		);
+
+		// Read-only embedding status for the current post. The JSON flags keep any
+		// stored value from closing the script element.
+		$post   = get_post();
+		$status = $post ? self::get_post_embedding_status( $post->ID ) : self::get_post_embedding_status( 0 );
+		wp_add_inline_script(
+			'wpvdb-editor-row',
+			'window.wpvdbEditorData = ' . wp_json_encode( $status, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT ) . ';',
+			'before'
 		);
 
 		// Enqueue styles for the editor plugin.
@@ -2722,7 +2690,7 @@ class Admin {
 			add_settings_error(
 				'wpvdb_settings',
 				'provider_change_reindex_active',
-				$this->get_model_migration_blocked_message( $blocking_job ),
+				esc_html( $this->get_model_migration_blocked_message( $blocking_job ) ),
 				'error'
 			);
 			set_transient( 'settings_errors', get_settings_errors(), 30 );
@@ -2754,8 +2722,8 @@ class Admin {
 				'provider_change_enqueue_failed',
 				sprintf(
 					/* translators: %s: error message from the enqueuer */
-					__( 'Could not start the re-embed job: %s. The pending change has not been applied; please resolve the error and try again.', 'wpvdb' ),
-					$job->get_error_message()
+					esc_html__( 'Could not start the re-embed job: %s. The pending change has not been applied; please resolve the error and try again.', 'wpvdb' ),
+					esc_html( $job->get_error_message() )
 				),
 				'error'
 			);

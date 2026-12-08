@@ -3,7 +3,7 @@
  */
 const { registerPlugin } = wp.plugins;
 const { PluginPostStatusInfo } = wp.editPost;
-const { useSelect, useDispatch } = wp.data;
+const { useSelect } = wp.data;
 const { __, sprintf } = wp.i18n;
 const { Fragment, useState, createElement } = wp.element;
 const { Button, Spinner, Tooltip } = wp.components;
@@ -20,19 +20,15 @@ const EmbeddingStatusInfo = () => {
     // Get current post ID
     const postId = useSelect(select => select('core/editor').getCurrentPostId());
     
-    // Get meta data about embedding status
-    const embeddingData = useSelect(select => {
-        const meta = select('core/editor').getEditedPostAttribute('meta') || {};
-        return {
-            isEmbedded: meta._wpvdb_embedded === true,
-            chunksCount: meta._wpvdb_chunks_count || 0,
-            embeddedDate: meta._wpvdb_embedded_date || '',
-            embeddedModel: meta._wpvdb_embedded_model || '',
-        };
-    }, []);
-    
-    // Get dispatch functions for updating post meta
-    const { editPost } = useDispatch('core/editor');
+    // Embedding status is read-only server data (window.wpvdbEditorData). The
+    // _wpvdb_* post meta is written only by the embedding pipeline, never by the editor.
+    const initialData = window.wpvdbEditorData || {};
+    const [embeddingData, setEmbeddingData] = useState({
+        isEmbedded: initialData.isEmbedded === true,
+        chunksCount: parseInt(initialData.chunksCount, 10) || 0,
+        embeddedDate: initialData.embeddedDate || '',
+        embeddedModel: initialData.embeddedModel || '',
+    });
     
     // Format the date for display
     const dateFormatted = embeddingData.embeddedDate 
@@ -60,15 +56,13 @@ const EmbeddingStatusInfo = () => {
             if (response.success) {
                 setStatusMessage(__('Embeddings queued for processing!', 'wpvdb'));
                 
-                // Update the post meta to show it's being processed
-                // This will be replaced with actual values when embeddings are generated
-                editPost({ 
-                    meta: { 
-                        _wpvdb_embedded: true,
-                        _wpvdb_chunks_count: 0,
-                        _wpvdb_embedded_date: new Date().toISOString(),
-                        _wpvdb_embedded_model: 'processing' 
-                    } 
+                // Show the queued state locally; the stored status is refreshed
+                // by the embedding pipeline and shown on the next editor load.
+                setEmbeddingData({
+                    isEmbedded: true,
+                    chunksCount: 0,
+                    embeddedDate: new Date().toISOString(),
+                    embeddedModel: 'processing'
                 });
             } else {
                 setStatusMessage(__('Error: Could not queue embeddings', 'wpvdb'));

@@ -171,14 +171,16 @@ class Settings {
 
 					$provider_data  = Providers::get_provider( $provider );
 					$provider_label = ( is_array( $provider_data ) && ! empty( $provider_data['label'] ) ) ? $provider_data['label'] : $provider;
+
+					// settings_errors() prints messages as raw HTML, so escape every dynamic part.
 					add_settings_error(
 						'wpvdb_settings',
 						'wpvdb_invalid_api_key_' . $provider,
 						sprintf(
 							/* translators: 1: provider name, 2: error message returned by the provider. */
-							__( 'The %1$s API key was rejected and was not saved: %2$s', 'wpvdb' ),
-							$provider_label,
-							$key_error->get_error_message()
+							esc_html__( 'The %1$s API key was rejected and was not saved: %2$s', 'wpvdb' ),
+							esc_html( $provider_label ),
+							esc_html( $key_error->get_error_message() )
 						),
 						'error'
 					);
