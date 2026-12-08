@@ -25,6 +25,11 @@ class Maintenance {
 	const NON_INDEXABLE_PURGE_CURSOR = 'wpvdb_non_indexable_purge_cursor';
 
 	/**
+	 * Transient that marks the maintenance schedule as recently checked.
+	 */
+	const SCHEDULE_CHECK_TRANSIENT = 'wpvdb_maintenance_schedule_checked';
+
+	/**
 	 * Database instance
 	 *
 	 * @var Database
@@ -39,8 +44,13 @@ class Maintenance {
 	public static function init() {
 		self::$database = new Database();
 
-		// Schedule maintenance tasks.
-		self::schedule_maintenance_tasks();
+		// Action Scheduler's functions don't exist yet when the plugin loads,
+		// so schedule the maintenance tasks once it has initialized.
+		if ( did_action( 'action_scheduler_init' ) ) {
+			self::schedule_maintenance_tasks();
+		} else {
+			add_action( 'action_scheduler_init', array( __CLASS__, 'schedule_maintenance_tasks' ) );
+		}
 
 		// Hook into WordPress maintenance actions.
 		add_action( 'wpvdb_daily_maintenance', array( __CLASS__, 'daily_maintenance' ) );
@@ -53,10 +63,18 @@ class Maintenance {
 	 *
 	 * @since 1.0.13
 	 */
-	private static function schedule_maintenance_tasks() {
+	public static function schedule_maintenance_tasks() {
 		if ( ! function_exists( 'as_schedule_recurring_action' ) ) {
 			return;
 		}
+
+		// Checking costs a query per task, so only do it on admin and cron
+		// requests, and at most once a day.
+		if ( ( ! is_admin() && ! wp_doing_cron() ) || get_transient( self::SCHEDULE_CHECK_TRANSIENT ) ) {
+			return;
+		}
+
+		set_transient( self::SCHEDULE_CHECK_TRANSIENT, 1, DAY_IN_SECONDS );
 
 		// Daily maintenance.
 		if ( ! as_has_scheduled_action( 'wpvdb_daily_maintenance' ) ) {
@@ -256,8 +274,9 @@ class Maintenance {
 	/**
 	 * Remove embeddings whose post is no longer indexable.
 	 *
-	 * Candidates are posts that are unpublished, password protected or of a post type that
-	 * is not viewable, read in doc_id order. Each one is confirmed with
+	 * Candidates are posts that are unpublished, password protected or of a
+	 * registered post type that is not viewable, read in doc_id order. Each one
+	 * is confirmed with
 	 * Indexability::is_indexable(), so posts opted in through the
 	 * `wpvdb_is_post_indexable` filter keep their rows.
 	 *
@@ -279,11 +298,19 @@ class Maintenance {
 		$removed    = 0;
 		$finished   = false;
 
-		$viewable_types = array_values( array_filter( get_post_types(), 'is_post_type_viewable' ) );
-		$type_clause    = empty( $viewable_types ) ? '' : ' OR p.post_type NOT IN (' . implode( ', ', array_fill( 0, count( $viewable_types ), '%s' ) ) . ')';
+		// Only registered post types that aren't viewable. A type that is not
+		// registered right now (its plugin may be temporarily inactive) is left
+		// alone, so its embeddings survive until the plugin is back.
+		$hidden_types = array();
+		foreach ( get_post_types() as $post_type ) {
+			if ( ! is_post_type_viewable( $post_type ) ) {
+				$hidden_types[] = $post_type;
+			}
+		}
+		$type_clause = empty( $hidden_types ) ? '' : ' OR p.post_type IN (' . implode( ', ', array_fill( 0, count( $hidden_types ), '%s' ) ) . ')';
 
 		while ( $checked < $max_docs ) {
-			$params = array_merge( array( $last_id ), $viewable_types, array( $page_size ) );
+			$params = array_merge( array( $last_id ), $hidden_types, array( $page_size ) );
 
 			// phpcs:disable WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching, WordPress.DB.PreparedSQL.InterpolatedNotPrepared, WordPress.DB.PreparedSQLPlaceholders.ReplacementsWrongNumber -- Table names cannot be placeholders; the post type list adds its own placeholders; maintenance reads must not be cached.
 			$doc_ids = $wpdb->get_col(

@@ -26,6 +26,12 @@ namespace {
 		}
 	}
 
+	if ( ! function_exists( 'is_wp_error' ) ) {
+		function is_wp_error( $thing ) {
+			return $thing instanceof \WP_Error;
+		}
+	}
+
 	if ( ! function_exists( 'delete_transient' ) ) {
 		function delete_transient( $transient ) {
 			unset( $GLOBALS['wpvdb_test_transients'][ $transient ] );
@@ -226,6 +232,26 @@ namespace WPVDB\Tests\Unit {
 			$this->assertSame( 'Permission denied', $response->data['message'] );
 		}
 
+		public function test_ajax_reembed_is_rate_limited() {
+			$GLOBALS['wpvdb_test_posts'][9]  = new \WP_Post( (object) array( 'ID' => 9 ) );
+			$GLOBALS['wpvdb_test_user_caps'] = array( 'edit_posts', 'edit_post' );
+			$_POST['post_id']                = 9;
+
+			$identifier = new \ReflectionMethod( \WPVDB\Security::class, 'get_rate_limit_identifier' );
+			if ( PHP_VERSION_ID < 80100 ) {
+				$identifier->setAccessible( true );
+			}
+			$GLOBALS['wpvdb_test_transients'][ \WPVDB\Security::RATE_LIMIT_PREFIX . 'reembed_' . $identifier->invoke( null ) ] = array(
+				'count' => 9999,
+				'start' => time(),
+			);
+
+			$response = $this->run_ajax( array( new Admin(), 'ajax_reembed_post' ) );
+
+			$this->assertFalse( $response->success );
+			$this->assertStringContainsString( 'Rate limit', $response->data['message'] );
+		}
+
 		public function test_maintenance_purges_rows_of_non_indexable_posts_only() {
 			$GLOBALS['wpvdb_test_posts'][3] = new \WP_Post(
 				(object) array(
@@ -259,7 +285,7 @@ namespace WPVDB\Tests\Unit {
 
 			$this->assertSame( 2, $removed );
 			$this->assertSame( array( 3, 4 ), $GLOBALS['wpdb']->deleted_doc_ids, 'Opted-in post 6 keeps its rows.' );
-			$this->assertStringContainsString( "p.post_type NOT IN ('post', 'page')", $GLOBALS['wpdb']->queries[0], 'Published posts of non-viewable types are candidates too.' );
+			$this->assertStringContainsString( "p.post_type IN ('internal_log')", $GLOBALS['wpdb']->queries[0], 'Only registered, non-viewable post types are candidates by type.' );
 		}
 
 		public function test_maintenance_purge_resumes_where_the_previous_run_stopped() {

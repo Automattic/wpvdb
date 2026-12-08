@@ -1933,6 +1933,12 @@ class Admin {
 			wp_send_json_error( array( 'message' => __( 'Permission denied', 'wpvdb' ) ) );
 		}
 
+		// Each call queues a provider request, like the REST re-embed route.
+		$rate_check = Security::check_rate_limit( 'reembed' );
+		if ( is_wp_error( $rate_check ) ) {
+			wp_send_json_error( array( 'message' => $rate_check->get_error_message() ), 429 );
+		}
+
 		// Queue for re-embedding.
 		$queue = new WPVDB_Queue();
 		$queue->push_to_queue( WPVDB_Queue::build_item( $post_id ) );
