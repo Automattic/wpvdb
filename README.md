@@ -140,6 +140,8 @@ $chunks = WPVDB\Core::enhanced_chunking([], 'Your long text content', 500);
 - `GET /wp-json/vdb/v1/metadata` - Get information about the vector database
 - `POST /wp-json/wp/v2/wpvdb/reembed` - Re-embed content from the block editor
 
+When API authentication is set to open access, anonymous requests are rate limited per client IP address, read from `REMOTE_ADDR`. If the site sits behind a reverse proxy that does not rewrite `REMOTE_ADDR`, list the proxy addresses (IPs or CIDR ranges) with the `wpvdb_trusted_proxies` filter so the client address is read from `X-Forwarded-For`.
+
 ## Configuration
 
 You can securely configure API keys by adding constants to your wp-config.php file:

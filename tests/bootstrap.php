@@ -496,8 +496,10 @@ if ( ! class_exists( 'WP_Error' ) ) {
 }
 
 if ( ! function_exists( 'current_user_can' ) ) {
-    function current_user_can( $capability ) {
-        return false;
+    function current_user_can( $capability, ...$args ) {
+        // Tests grant capabilities through this global; none are granted by default.
+        $caps = isset( $GLOBALS['wpvdb_test_user_caps'] ) ? (array) $GLOBALS['wpvdb_test_user_caps'] : array();
+        return in_array( $capability, $caps, true );
     }
 }
 

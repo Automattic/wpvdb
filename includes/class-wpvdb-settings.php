@@ -135,8 +135,15 @@ class Settings {
 			self::DEFAULTS['batch_size']
 		);
 
-		// Validate boolean settings.
-		$validated['require_auth']         = ! empty( $input['require_auth'] ) ? 1 : 0;
+		// Validate boolean settings. Authentication only changes when the
+		// submitted settings include the field; otherwise keep the stored value
+		// (required by default).
+		if ( array_key_exists( 'require_auth', $input ) ) {
+			$validated['require_auth'] = ! empty( $input['require_auth'] ) ? 1 : 0;
+		} else {
+			$stored                    = get_option( 'wpvdb_settings', array() );
+			$validated['require_auth'] = ( is_array( $stored ) && array_key_exists( 'require_auth', $stored ) && empty( $stored['require_auth'] ) ) ? 0 : 1;
+		}
 		$validated['enable_summarization'] = ! empty( $input['enable_summarization'] ) ? 1 : 0;
 
 		// Validate auto embed post types.

@@ -59,6 +59,11 @@ class REST {
 
 		$namespace = 'wpvdb/v1';
 
+		// Provider, transport and database error text never reaches non-admin callers.
+		if ( ! has_filter( 'rest_request_after_callbacks', array( __CLASS__, 'redact_error_response' ) ) ) {
+			add_filter( 'rest_request_after_callbacks', array( __CLASS__, 'redact_error_response' ), 10, 3 );
+		}
+
 		register_rest_route(
 			$namespace,
 			'/system',
@@ -140,18 +145,13 @@ class REST {
 	 * @return bool|\WP_Error True if allowed, WP_Error if denied.
 	 */
 	public static function default_permission_check() {
-		// Check if authentication is required (from individual option or from settings array).
-		$require_auth = get_option( 'wpvdb_require_auth', 1 );
-
-		// Also check the settings array for compatibility with new format.
-		$settings = get_option( 'wpvdb_settings', array() );
-		if ( isset( $settings['require_auth'] ) ) {
-			$require_auth = $settings['require_auth'];
-		}
+		// Same source the settings screen warns from; authentication is
+		// required unless the stored settings explicitly turn it off.
+		$require_auth = Settings::is_auth_required();
 
 		Logger::debug( 'Permission check', array( 'require_auth' => $require_auth ) );
 
-		if ( empty( $require_auth ) ) {
+		if ( ! $require_auth ) {
 			// If authentication is disabled, allow public access but log it.
 			Logger::notice( 'Public access granted (authentication disabled)' );
 			return true;
@@ -186,6 +186,60 @@ class REST {
 
 		Logger::debug( 'Access granted', array( 'user_id' => get_current_user_id() ) );
 		return true;
+	}
+
+	/**
+	 * Replace upstream error detail with a plugin-authored message for non-admins.
+	 *
+	 * Errors with a 4xx status are request-validation errors the plugin writes
+	 * with fixed messages (missing fields, rate limits, permissions), and pass
+	 * through unchanged. Anything else comes from the embedding provider, the
+	 * HTTP transport, the database or an exception, and its message can carry
+	 * account identifiers, quota state, hosts or SQL. Callers with
+	 * manage_options get the original error; everyone else gets a stable
+	 * generic error, and the detail goes to the log.
+	 *
+	 * Routes are matched by their handler rather than by path, because core
+	 * matches REST paths case-insensitively (`/WPVDB/v1/query` reaches the
+	 * same callback).
+	 *
+	 * @param mixed            $response Response from the route callback.
+	 * @param array            $handler  Route handler.
+	 * @param \WP_REST_Request $request  Request.
+	 * @return mixed
+	 */
+	public static function redact_error_response( $response, $handler, $request ) {
+		if ( ! is_wp_error( $response ) ) {
+			return $response;
+		}
+
+		$callback = is_array( $handler ) && isset( $handler['callback'] ) ? $handler['callback'] : null;
+		if ( ! is_array( $callback ) || ! isset( $callback[0] ) || __CLASS__ !== $callback[0] ) {
+			return $response;
+		}
+
+		$data   = $response->get_error_data();
+		$status = is_array( $data ) && isset( $data['status'] ) ? (int) $data['status'] : 0;
+
+		if ( ( $status >= 400 && $status < 500 ) || current_user_can( 'manage_options' ) ) {
+			return $response;
+		}
+
+		Logger::error(
+			'REST error redacted for caller',
+			array(
+				'route'   => is_object( $request ) && method_exists( $request, 'get_route' ) ? (string) $request->get_route() : '',
+				'code'    => $response->get_error_code(),
+				'message' => $response->get_error_message(),
+				'status'  => $status,
+			)
+		);
+
+		return new \WP_Error(
+			'wpvdb_request_failed',
+			__( 'The request could not be completed. Contact the site administrator if this continues.', 'wpvdb' ),
+			array( 'status' => $status >= 500 ? $status : 502 )
+		);
 	}
 
 	/**
@@ -526,10 +580,24 @@ class REST {
 			10
 		);
 
-		$text               = isset( $data['query'] ) ? sanitize_textarea_field( $data['query'] ) : '';
-		$model              = isset( $data['model'] ) ? sanitize_text_field( $data['model'] ) : '';
-		$model              = $model ? $model : Settings::get_default_model();
-		$provider           = isset( $data['provider'] ) ? sanitize_text_field( $data['provider'] ) : Settings::get_active_provider();
+		$text            = isset( $data['query'] ) ? sanitize_textarea_field( $data['query'] ) : '';
+		$requested_model = isset( $data['model'] ) ? sanitize_text_field( $data['model'] ) : '';
+		$model           = $requested_model ? $requested_model : Settings::get_default_model();
+		$active_provider = Settings::get_active_provider();
+		$provider        = ! empty( $data['provider'] ) ? sanitize_key( $data['provider'] ) : $active_provider;
+
+		// Only administrators may route a query to another provider or to a
+		// model outside the registry; anyone else uses the site's configuration.
+		if ( ! current_user_can( 'manage_options' ) ) {
+			if ( $provider !== $active_provider ) {
+				return new \WP_Error( 'wpvdb_invalid_provider', __( 'The requested provider is not available.', 'wpvdb' ), array( 'status' => 400 ) );
+			}
+
+			if ( ! $has_provided_vector && '' !== $requested_model && ! Models::get_model( $provider, $requested_model ) ) {
+				return new \WP_Error( 'wpvdb_invalid_model', __( 'The requested model is not available.', 'wpvdb' ), array( 'status' => 400 ) );
+			}
+		}
+
 		$api_base           = $has_provided_vector ? '' : Settings::get_api_base_for_provider( $provider );
 		$cache_key_override = null;
 		$normalized_vector  = null;
@@ -1113,6 +1181,12 @@ class REST {
 			);
 		}
 
+		// Each call queues a paid provider request.
+		$rate_check = Security::check_rate_limit( 'reembed' );
+		if ( is_wp_error( $rate_check ) ) {
+			return $rate_check;
+		}
+
 		$post_id = absint( $request->get_param( 'post_id' ) );
 
 		if ( ! $post_id ) {
@@ -1133,6 +1207,12 @@ class REST {
 					'message' => __( 'Post not found', 'wpvdb' ),
 				)
 			);
+		}
+
+		// Re-embedding is an editorial action on one post, and each call is a
+		// paid provider request, so the caller must be able to edit that post.
+		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+			return new \WP_Error( 'rest_forbidden', __( 'You do not have permission to re-embed this post.', 'wpvdb' ), array( 'status' => rest_authorization_required_code() ) );
 		}
 
 		// Queue for processing.
