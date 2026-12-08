@@ -1,0 +1,149 @@
+<?php
+/**
+ * Requests must not create recurring Action Scheduler queue-runner jobs, and
+ * the ones older versions created must be cleaned up.
+ *
+ * @package WPVDB
+ */
+
+namespace {
+	/**
+	 * Declare Action Scheduler function stubs backed by an in-memory action list.
+	 *
+	 * Called only inside separate-process tests: other code probes these
+	 * functions with function_exists(), so declaring them at file load would
+	 * change the behavior of unrelated tests.
+	 */
+	function wpvdb_test_load_action_scheduler_stubs() {
+		if ( ! function_exists( 'as_unschedule_action' ) ) {
+			function as_unschedule_action( $hook, $args = array(), $group = '' ) {
+				foreach ( $GLOBALS['wpvdb_test_as_actions'] as $id => $action ) {
+					if ( 'pending' === $action['status'] && $hook === $action['hook'] && $args === $action['args'] && $group === $action['group'] ) {
+						$GLOBALS['wpvdb_test_as_actions'][ $id ]['status'] = 'canceled';
+						return $id;
+					}
+				}
+				return null;
+			}
+		}
+
+		if ( ! function_exists( 'as_has_scheduled_action' ) ) {
+			function as_has_scheduled_action( $hook, $args = null, $group = '' ) {
+				foreach ( $GLOBALS['wpvdb_test_as_actions'] as $action ) {
+					if ( in_array( $action['status'], array( 'pending', 'in-progress' ), true ) && $hook === $action['hook'] && $group === $action['group'] ) {
+						return true;
+					}
+				}
+				return false;
+			}
+		}
+
+		if ( ! function_exists( 'wp_doing_cron' ) ) {
+			function wp_doing_cron() {
+				return true;
+			}
+		}
+	}
+}
+
+namespace WPVDB\Tests\Unit {
+
+	use PHPUnit\Framework\TestCase;
+	use WPVDB\Plugin;
+
+	class QueueRunnerSchedulingTest extends TestCase {
+
+		/**
+		 * Load the Plugin class inside a separate-process test only: once it is
+		 * defined, the integration harness skips loading wpvdb.php in a shared run.
+		 */
+		private function load_plugin_classes() {
+			foreach ( array( 'admin', 'maintenance', 'activation', 'query', 'plugin' ) as $class_file ) {
+				require_once dirname( __DIR__, 2 ) . "/includes/class-wpvdb-{$class_file}.php";
+			}
+		}
+
+		/**
+		 * Seed pending legacy runner actions plus one unrelated action.
+		 *
+		 * @param int    $count  Number of legacy actions.
+		 * @param string $status Status of the legacy actions.
+		 */
+		private function seed_actions( $count, $status = 'pending' ) {
+			$GLOBALS['wpvdb_test_as_actions'] = array(
+				1 => array(
+					'hook'   => 'action_scheduler_run_queue',
+					'args'   => array(),
+					'group'  => 'another-plugin',
+					'status' => 'pending',
+				),
+			);
+
+			for ( $i = 0; $i < $count; $i++ ) {
+				$GLOBALS['wpvdb_test_as_actions'][] = array(
+					'hook'   => 'action_scheduler_run_queue',
+					'args'   => array(),
+					'group'  => 'action-scheduler',
+					'status' => $status,
+				);
+			}
+		}
+
+		private function count_actions( $group, $status ) {
+			return count(
+				array_filter(
+					$GLOBALS['wpvdb_test_as_actions'],
+					static function ( $action ) use ( $group, $status ) {
+						return $group === $action['group'] && $status === $action['status'];
+					}
+				)
+			);
+		}
+
+		public function test_no_plugin_code_schedules_the_action_scheduler_queue_hook() {
+			$root  = dirname( __DIR__, 2 );
+			$files = array_merge( glob( $root . '/includes/*.php' ), glob( $root . '/includes/cli/*.php' ), array( $root . '/wpvdb.php' ) );
+
+			foreach ( $files as $file ) {
+				$source = (string) file_get_contents( $file );
+				$this->assertDoesNotMatchRegularExpression(
+					'/as_(schedule_cron_action|schedule_recurring_action|schedule_single_action|enqueue_async_action)\s*\([^;]*action_scheduler_run_queue/s',
+					$source,
+					basename( $file ) . ' must not schedule action_scheduler_run_queue.'
+				);
+			}
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_cleanup_cancels_only_the_plugins_leftover_runner_actions() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 3 );
+
+			Plugin::get_instance()->deactivate();
+
+			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'pending' ) );
+			$this->assertSame( 1, $this->count_actions( 'another-plugin', 'pending' ), 'Actions in other groups are not ours to cancel.' );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_cleanup_keeps_running_until_nothing_is_left() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 1, 'in-progress' );
+
+			Plugin::get_instance()->maybe_unschedule_legacy_queue_runner();
+			$this->assertFalse( get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ), 'A running instance reschedules itself, so the cleanup must run again.' );
+
+			$GLOBALS['wpvdb_test_as_actions'][2]['status'] = 'complete';
+			Plugin::get_instance()->maybe_unschedule_legacy_queue_runner();
+			$this->assertSame( 1, get_option( Plugin::LEGACY_RUNNER_CLEANED_OPTION ) );
+		}
+	}
+}

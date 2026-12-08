@@ -131,9 +131,6 @@ add_action( 'wpvdb_maybe_deactivate_plugin', array( $wpvdb_plugin, 'maybe_deacti
 // Add action for processing fallback queue.
 if ( ! wpvdb_is_playground_runtime() ) {
 	add_action( 'wpvdb_process_fallback_queue', array( $wpvdb_plugin, 'process_fallback_queue' ) );
-
-	// Add action for running action scheduler more frequently in admin.
-	add_action( 'init', array( $wpvdb_plugin, 'maybe_run_action_scheduler' ) );
 }
 
 // Add vector index to existing tables during plugin updates.
