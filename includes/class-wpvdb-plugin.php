@@ -38,6 +38,12 @@ class Plugin {
 	const LEGACY_RUNNER_CONFIRM_DELAY = 600;
 
 	/**
+	 * Microseconds between checks while deactivation waits for a running
+	 * legacy action to finish.
+	 */
+	const LEGACY_RUNNER_POLL_INTERVAL = 250000;
+
+	/**
 	 * Plugin instance
 	 *
 	 * @var Plugin
@@ -443,13 +449,19 @@ class Plugin {
 	 */
 	public function deactivate() {
 		// Nothing cleans up after deactivation, so keep going until none are
-		// left, a pass cancels nothing, or the time budget runs out.
+		// left or the time budget runs out.
 		$deadline = time() + 20;
 
 		do {
 			$cancelled = 0;
 			$is_clean  = $this->unschedule_legacy_queue_runner( 1000, $cancelled );
-		} while ( ! $is_clean && $cancelled > 0 && time() < $deadline );
+
+			if ( ! $is_clean && 0 === $cancelled ) {
+				// One is running, and it schedules its next occurrence when it
+				// finishes. Wait for that so the new one gets cancelled too.
+				usleep( self::LEGACY_RUNNER_POLL_INTERVAL );
+			}
+		} while ( ! $is_clean && time() < $deadline );
 	}
 
 	/**

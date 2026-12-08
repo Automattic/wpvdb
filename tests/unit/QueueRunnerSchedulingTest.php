@@ -29,6 +29,12 @@ namespace {
 
 		if ( ! function_exists( 'as_has_scheduled_action' ) ) {
 			function as_has_scheduled_action( $hook, $args = null, $group = '' ) {
+				// Lets a test change the action list between checks, the way
+				// another process would.
+				if ( isset( $GLOBALS['wpvdb_test_as_on_check'] ) ) {
+					call_user_func( $GLOBALS['wpvdb_test_as_on_check'] );
+				}
+
 				foreach ( $GLOBALS['wpvdb_test_as_actions'] as $action ) {
 					if ( in_array( $action['status'], array( 'pending', 'in-progress' ), true ) && $hook === $action['hook'] && $group === $action['group'] ) {
 						return true;
@@ -141,6 +147,42 @@ namespace WPVDB\Tests\Unit {
 			Plugin::get_instance()->deactivate();
 
 			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'pending' ) );
+		}
+
+		/**
+		 * @runInSeparateProcess
+		 * @preserveGlobalState disabled
+		 */
+		public function test_deactivation_waits_for_a_running_instance_and_cancels_its_successor() {
+			$this->load_plugin_classes();
+			\wpvdb_test_load_action_scheduler_stubs();
+			$this->seed_actions( 1, 'in-progress' );
+
+			$checks                            = 0;
+			$GLOBALS['wpvdb_test_as_on_check'] = static function () use ( &$checks ) {
+				if ( 2 !== ++$checks ) {
+					return;
+				}
+
+				// The running instance finishes and schedules its next occurrence.
+				foreach ( $GLOBALS['wpvdb_test_as_actions'] as $id => $action ) {
+					if ( 'in-progress' === $action['status'] ) {
+						$GLOBALS['wpvdb_test_as_actions'][ $id ]['status'] = 'complete';
+					}
+				}
+				$GLOBALS['wpvdb_test_as_actions'][] = array(
+					'hook'   => 'action_scheduler_run_queue',
+					'args'   => array(),
+					'group'  => 'action-scheduler',
+					'status' => 'pending',
+				);
+			};
+
+			Plugin::get_instance()->deactivate();
+
+			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'in-progress' ) );
+			$this->assertSame( 0, $this->count_actions( 'action-scheduler', 'pending' ), 'The occurrence scheduled by the running instance is cancelled too.' );
+			$this->assertSame( 1, $this->count_actions( 'action-scheduler', 'canceled' ) );
 		}
 
 		/**
