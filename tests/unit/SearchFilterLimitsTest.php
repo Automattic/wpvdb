@@ -1,7 +1,7 @@
 <?php
 /**
  * Request filters are validated before they reach SQL, and taxonomy filters
- * run as a subquery.
+ * run as one correlated subquery per clause.
  *
  * @package WPVDB
  */
@@ -38,8 +38,12 @@ namespace {
 		/**
 		 * Stand-in for core's WP_Tax_Query term resolution.
 		 *
-		 * Numeric terms resolve to themselves; slugs and names resolve through
-		 * $GLOBALS['wpvdb_test_term_ids'] and unknown ones are dropped.
+		 * Terms are looked up inside the clause's taxonomy, as core does.
+		 * $GLOBALS['wpvdb_test_term_ids'] maps taxonomy to slug and ID. Slugs
+		 * and names resolve through their taxonomy's map and unknown ones are
+		 * dropped. Numeric terms resolve to themselves unless the ID belongs to
+		 * another taxonomy. Each lookup is counted in
+		 * $GLOBALS['wpvdb_test_term_lookups'].
 		 */
 		class WP_Tax_Query {
 			public function __construct( $queries ) {
@@ -50,11 +54,23 @@ namespace {
 					return;
 				}
 
-				$known    = isset( $GLOBALS['wpvdb_test_term_ids'] ) ? $GLOBALS['wpvdb_test_term_ids'] : array();
+				$GLOBALS['wpvdb_test_term_lookups'] = ( isset( $GLOBALS['wpvdb_test_term_lookups'] ) ? $GLOBALS['wpvdb_test_term_lookups'] : 0 ) + 1;
+
+				$by_taxonomy = isset( $GLOBALS['wpvdb_test_term_ids'] ) ? $GLOBALS['wpvdb_test_term_ids'] : array();
+				$known       = isset( $by_taxonomy[ $query['taxonomy'] ] ) ? $by_taxonomy[ $query['taxonomy'] ] : array();
+				$foreign     = array();
+				foreach ( $by_taxonomy as $taxonomy => $ids ) {
+					if ( $taxonomy !== $query['taxonomy'] ) {
+						$foreign = array_merge( $foreign, array_values( $ids ) );
+					}
+				}
+
 				$resolved = array();
 				foreach ( $query['terms'] as $term ) {
 					if ( is_numeric( $term ) ) {
-						$resolved[] = (int) $term;
+						if ( ! in_array( (int) $term, $foreign, true ) ) {
+							$resolved[] = (int) $term;
+						}
 					} elseif ( isset( $known[ $term ] ) ) {
 						$resolved[] = $known[ $term ];
 					}
@@ -170,15 +186,21 @@ namespace WPVDB\Tests\Unit {
 			$this->original_wpdb                 = isset( $GLOBALS['wpdb'] ) ? $GLOBALS['wpdb'] : null;
 			$GLOBALS['wpdb']                     = new Filter_Spy_Wpdb();
 			$GLOBALS['wpvdb_test_term_ids']      = array(
-				'news'  => 5,
-				'local' => 6,
+				'category' => array(
+					'news'  => 5,
+					'local' => 6,
+				),
+				'post_tag' => array(
+					'news' => 9,
+				),
 			);
 			$GLOBALS['wpvdb_test_term_children'] = array();
+			$GLOBALS['wpvdb_test_term_lookups']  = 0;
 		}
 
 		protected function tearDown(): void {
 			$GLOBALS['wpdb'] = $this->original_wpdb;
-			unset( $GLOBALS['wpvdb_test_term_ids'], $GLOBALS['wpvdb_test_term_children'] );
+			unset( $GLOBALS['wpvdb_test_term_ids'], $GLOBALS['wpvdb_test_term_children'], $GLOBALS['wpvdb_test_term_lookups'] );
 			parent::tearDown();
 		}
 
@@ -227,6 +249,10 @@ namespace WPVDB\Tests\Unit {
 			);
 		}
 
+		private function first_match_sql( array $ids ) {
+			return '( SELECT 1 FROM wp_term_relationships WHERE object_id = e.doc_id AND term_taxonomy_id IN (' . implode( ',', $ids ) . ') LIMIT 1 )';
+		}
+
 		private function count_sql( array $ids ) {
 			return '( SELECT COUNT(1) FROM wp_term_relationships WHERE object_id = e.doc_id AND term_taxonomy_id IN (' . implode( ',', $ids ) . ') )';
 		}
@@ -248,6 +274,19 @@ namespace WPVDB\Tests\Unit {
 
 			$this->assertSame( 'wpvdb_invalid_filters', $result->get_error_code() );
 			$this->assertSame( 0, $GLOBALS['wpdb']->query_count );
+			$this->assertSame( 0, $GLOBALS['wpvdb_test_term_lookups'] );
+		}
+
+		public function test_terms_are_not_looked_up_for_a_request_that_fails_a_later_check() {
+			$GLOBALS['wpvdb_test_term_children'][5] = array( 50, 51 );
+
+			$this->assert_rejected(
+				array(
+					'tax_query'  => array( $this->category_clause( 'news' ), $this->category_clause( 'local' ) ),
+					'date_query' => array( array( 'after' => '2025-01-01', 'column' => 'e.embedding_date' ) ),
+				)
+			);
+			$this->assertSame( 0, $GLOBALS['wpvdb_test_term_lookups'] );
 		}
 
 		/**
@@ -284,6 +323,45 @@ namespace WPVDB\Tests\Unit {
 			$GLOBALS['wpvdb_test_term_children'][5] = range( 1000, 1600 );
 
 			$this->assert_rejected( array( 'tax_query' => array( $this->category_clause( 'news' ) ) ) );
+
+			// One lookup turns the slug into an ID. The expanded list is over
+			// the limit, so the lookup that would load every child never runs.
+			$this->assertSame( 1, $GLOBALS['wpvdb_test_term_lookups'] );
+		}
+
+		public function test_child_terms_shared_by_two_requested_terms_count_once() {
+			$GLOBALS['wpvdb_test_term_children'][5] = range( 1000, 1300 );
+			$GLOBALS['wpvdb_test_term_children'][6] = range( 1000, 1300 );
+
+			$clean = Search::validate_request_filters(
+				array(
+					'tax_query' => array(
+						array(
+							'taxonomy' => 'category',
+							'field'    => 'slug',
+							'terms'    => array( 'news', 'local' ),
+						),
+					),
+				)
+			);
+
+			$this->assertIsArray( $clean );
+		}
+
+		public function test_child_terms_are_not_resolved_for_clauses_that_ignore_them() {
+			$GLOBALS['wpvdb_test_term_children'][5] = range( 1000, 1600 );
+
+			$clean = Search::validate_request_filters(
+				array(
+					'tax_query' => array(
+						array_merge( $this->category_clause( 'news' ), array( 'operator' => 'EXISTS' ) ),
+						array_merge( $this->category_clause( 'news' ), array( 'include_children' => false ) ),
+					),
+				)
+			);
+
+			$this->assertIsArray( $clean );
+			$this->assertSame( 0, $GLOBALS['wpvdb_test_term_lookups'] );
 		}
 
 		public function test_caller_chosen_date_column_is_rejected() {
@@ -357,6 +435,7 @@ namespace WPVDB\Tests\Unit {
 						),
 					),
 					'date_query' => array(
+						'relation' => 'AND',
 						array(
 							'after'  => '2025-01-01',
 							'before' => array( 'year' => 2025, 'month' => 12 ),
@@ -367,7 +446,54 @@ namespace WPVDB\Tests\Unit {
 			);
 		}
 
-		public function test_each_clause_compiles_to_its_own_correlated_count_with_no_joins() {
+		public function test_equivalent_requests_rebuild_to_the_same_filters() {
+			$spelled_out = Search::validate_request_filters(
+				array(
+					'tax_query'  => array(
+						'relation' => 'AND',
+						array(
+							'taxonomy' => 'post_tag',
+							'field'    => 'term_id',
+							'terms'    => array( 7, 8 ),
+							'operator' => 'IN',
+						),
+						array(
+							'relation' => 'and',
+							$this->category_clause( 'news' ),
+						),
+					),
+					'date_query' => array(
+						'relation' => 'AND',
+						array( 'year' => 2025 ),
+					),
+				)
+			);
+			$shorthand   = Search::validate_request_filters(
+				array(
+					'tax_query'  => array(
+						array(
+							'taxonomy' => 'post_tag',
+							'terms'    => array( '7', 8, '7' ),
+						),
+						array(
+							array(
+								'taxonomy' => 'category',
+								'field'    => 'slug',
+								'terms'    => 'news',
+							),
+						),
+					),
+					'date_query' => array(
+						array( 'year' => 2025 ),
+					),
+				)
+			);
+
+			$this->assertSame( $spelled_out, $shorthand );
+			$this->assertSame( Search::filters_cache_seed( $spelled_out ), Search::filters_cache_seed( $shorthand ) );
+		}
+
+		public function test_each_clause_compiles_to_its_own_correlated_subquery_with_no_joins() {
 			$compiled = $this->compile(
 				array(
 					$this->tag_ids_clause( array( 1, 2 ) ),
@@ -377,7 +503,7 @@ namespace WPVDB\Tests\Unit {
 			);
 
 			$this->assertSame(
-				'( ' . $this->count_sql( array( 1, 2 ) ) . ' > 0 AND ' . $this->count_sql( array( 3 ) ) . ' > 0 AND ' . $this->count_sql( array( 4 ) ) . ' > 0 )',
+				'( ' . $this->first_match_sql( array( 1, 2 ) ) . ' IS NOT NULL AND ' . $this->first_match_sql( array( 3 ) ) . ' IS NOT NULL AND ' . $this->first_match_sql( array( 4 ) ) . ' IS NOT NULL )',
 				$compiled['tax']
 			);
 			$this->assertStringNotContainsString( 'term_relationships', $compiled['join'] );
@@ -399,12 +525,31 @@ namespace WPVDB\Tests\Unit {
 				)
 			);
 
-			$exists = "( SELECT COUNT(1) FROM wp_term_relationships tr INNER JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = 'post_tag' AND tr.object_id = e.doc_id ) > 0";
+			$exists = "( SELECT 1 FROM wp_term_relationships tr INNER JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = 'post_tag' AND tr.object_id = e.doc_id LIMIT 1 ) IS NOT NULL";
 
 			$this->assertSame(
-				'( ' . $this->count_sql( array( 1 ) ) . ' = 0 OR ( ' . $this->count_sql( array( 2, 3 ) ) . ' = 2 AND ' . $exists . ' ) )',
+				'( ' . $this->first_match_sql( array( 1 ) ) . ' IS NULL OR ( ' . $this->count_sql( array( 2, 3 ) ) . ' = 2 AND ' . $exists . ' ) )',
 				$compiled['tax']
 			);
+		}
+
+		public function test_not_exists_compiles_to_a_subquery_with_no_first_row() {
+			$compiled = $this->compile( array( array( 'taxonomy' => 'post_tag', 'operator' => 'NOT EXISTS' ) ) );
+
+			$this->assertSame(
+				"( ( SELECT 1 FROM wp_term_relationships tr INNER JOIN wp_term_taxonomy tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = 'post_tag' AND tr.object_id = e.doc_id LIMIT 1 ) IS NULL )",
+				$compiled['tax']
+			);
+		}
+
+		public function test_terms_are_looked_up_in_the_taxonomy_of_their_clause() {
+			$category_slug = $this->compile( array( array_merge( $this->category_clause( 'news' ), array( 'include_children' => false ) ) ) );
+			$tag_slug      = $this->compile( array( array( 'taxonomy' => 'post_tag', 'field' => 'slug', 'terms' => array( 'news' ) ) ) );
+			$foreign_id    = $this->compile( array( $this->tag_ids_clause( array( 5 ) ) ) );
+
+			$this->assertSame( '( ' . $this->first_match_sql( array( 5 ) ) . ' IS NOT NULL )', $category_slug['tax'] );
+			$this->assertSame( '( ' . $this->first_match_sql( array( 9 ) ) . ' IS NOT NULL )', $tag_slug['tax'] );
+			$this->assertSame( '( 0 = 1 )', $foreign_id['tax'] );
 		}
 
 		public function test_child_terms_are_included_for_hierarchical_taxonomies() {
@@ -413,8 +558,8 @@ namespace WPVDB\Tests\Unit {
 			$with_children    = $this->compile( array( $this->category_clause( 'news' ) ) );
 			$without_children = $this->compile( array( array_merge( $this->category_clause( 'news' ), array( 'include_children' => false ) ) ) );
 
-			$this->assertSame( '( ' . $this->count_sql( array( 50, 51, 5 ) ) . ' > 0 )', $with_children['tax'] );
-			$this->assertSame( '( ' . $this->count_sql( array( 5 ) ) . ' > 0 )', $without_children['tax'] );
+			$this->assertSame( '( ' . $this->first_match_sql( array( 50, 51, 5 ) ) . ' IS NOT NULL )', $with_children['tax'] );
+			$this->assertSame( '( ' . $this->first_match_sql( array( 5 ) ) . ' IS NOT NULL )', $without_children['tax'] );
 		}
 
 		public function test_clause_that_cannot_match_compiles_to_no_results() {
@@ -423,6 +568,36 @@ namespace WPVDB\Tests\Unit {
 
 			$this->assertSame( '( 0 = 1 )', $unknown_taxonomy['tax'] );
 			$this->assertSame( '( 0 = 1 )', $unknown_term['tax'] );
+		}
+
+		/**
+		 * These shapes can't come from a request, which is validated first.
+		 * They cover filters built in PHP.
+		 */
+		public function test_empty_clause_from_php_callers_compiles_to_no_results() {
+			$only_empty   = $this->compile( array( array() ) );
+			$with_sibling = $this->compile( array( $this->tag_ids_clause( array( 1 ) ), array() ) );
+
+			$this->assertSame( '( 0 = 1 )', $only_empty['tax'] );
+			$this->assertSame( '( ' . $this->first_match_sql( array( 1 ) ) . ' IS NOT NULL AND 0 = 1 )', $with_sibling['tax'] );
+		}
+
+		public function test_runaway_nesting_from_php_callers_compiles_to_no_results() {
+			$nested = array( $this->tag_ids_clause( array( 1 ) ) );
+			for ( $i = 0; $i < 12; $i++ ) {
+				$nested = array( $nested );
+			}
+
+			$compiled = $this->compile( $nested );
+
+			$this->assertStringContainsString( '0 = 1', $compiled['tax'] );
+			$this->assertStringNotContainsString( 'SELECT', $compiled['tax'] );
+		}
+
+		public function test_single_clause_passed_without_a_list_by_php_callers_is_applied() {
+			$compiled = $this->compile( $this->tag_ids_clause( array( 9 ) ) );
+
+			$this->assertSame( '( ' . $this->first_match_sql( array( 9 ) ) . ' IS NOT NULL )', $compiled['tax'] );
 		}
 	}
 }

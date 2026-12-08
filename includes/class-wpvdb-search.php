@@ -535,9 +535,9 @@ class Search {
 		}
 
 		if ( ! empty( $filters['tax_query'] ) ) {
-			// One correlated count per clause. Clauses are never joined to each
-			// other or onto the embeddings table, so the cost grows with the
-			// number of clauses instead of multiplying across them.
+			// One correlated subquery per clause. Clauses are never joined to
+			// each other or onto the embeddings table, so the cost grows with
+			// the number of clauses instead of multiplying across them.
 			$fragment = self::tax_filter_sql( $filters['tax_query'] );
 
 			if ( '' !== $fragment ) {
@@ -643,6 +643,17 @@ class Search {
 			return self::invalid_filters( sprintf( __( 'Unknown filter: %s.', 'wpvdb' ), sanitize_key( (string) $key ) ) );
 		}
 
+		// Child terms are added when a clause is compiled, so the expanded lists
+		// are bounded too. This needs term lookups, so it runs last, once the
+		// whole request has passed the checks above.
+		if ( isset( $clean['tax_query'] ) ) {
+			$checked = self::check_tax_resolved_terms( $clean['tax_query'], (int) $limits['max_tax_resolved_terms'] );
+
+			if ( is_wp_error( $checked ) ) {
+				return $checked;
+			}
+		}
+
 		return $clean;
 	}
 
@@ -670,7 +681,9 @@ class Search {
 			return self::invalid_filters( sprintf( __( 'tax_query accepts at most %d levels of nesting.', 'wpvdb' ), (int) $limits['max_depth'] ) );
 		}
 
-		$clean    = array();
+		// The relation is always set, so a request that spells out the default
+		// and one that leaves it out rebuild to the same filters.
+		$clean    = array( 'relation' => 'AND' );
 		$children = 0;
 
 		foreach ( $group as $key => $child ) {
@@ -776,24 +789,63 @@ class Search {
 			$include_children = ! in_array( $clause['include_children'], array( false, 0, '0', '', 'false' ), true );
 		}
 
-		$clean = array(
+		// Terms are stored the way they are compiled (IDs as integers, names and
+		// slugs as strings, no repeats), so equivalent requests rebuild to the
+		// same filters and share a cache entry.
+		$terms = 'term_id' === $field ? wp_parse_id_list( $terms ) : array_unique( array_map( 'strval', $terms ) );
+
+		return array(
 			'taxonomy'         => $taxonomy,
 			'field'            => $field,
 			'terms'            => array_values( $terms ),
 			'operator'         => strtoupper( $operator ),
 			'include_children' => $include_children,
 		);
+	}
 
-		// Child terms are added when the clause is compiled, so bound the expanded list too.
-		if ( $include_children && ! empty( $terms ) && is_taxonomy_hierarchical( $taxonomy ) ) {
-			$resolved = self::resolve_tax_term_ids( $clean );
+	/**
+	 * Check how many terms the clauses of a validated group expand to.
+	 *
+	 * Only clauses that pull in child terms can grow past what the request
+	 * listed, so only those are resolved.
+	 *
+	 * @param array $group Clean group from clean_tax_group().
+	 * @param int   $limit Most terms a clause may expand to.
+	 * @return true|\WP_Error
+	 */
+	private static function check_tax_resolved_terms( array $group, $limit ) {
+		foreach ( $group as $key => $child ) {
+			if ( ! is_int( $key ) ) {
+				continue;
+			}
 
-			if ( is_array( $resolved ) && count( $resolved ) > (int) $limits['max_tax_resolved_terms'] ) {
+			if ( ! array_key_exists( 'taxonomy', $child ) ) {
+				$checked = self::check_tax_resolved_terms( $child, $limit );
+
+				if ( is_wp_error( $checked ) ) {
+					return $checked;
+				}
+
+				continue;
+			}
+
+			$uses_terms = ! in_array( $child['operator'], array( 'EXISTS', 'NOT EXISTS' ), true ) && ! empty( $child['terms'] );
+
+			if ( ! $uses_terms || ! $child['include_children'] || ! is_taxonomy_hierarchical( $child['taxonomy'] ) ) {
+				continue;
+			}
+
+			$resolved = self::resolve_tax_term_ids( $child, $limit );
+			$too_many = is_wp_error( $resolved )
+				? 'wpvdb_too_many_terms' === $resolved->get_error_code()
+				: count( $resolved ) > $limit;
+
+			if ( $too_many ) {
 				return self::invalid_filters( __( 'tax_query matches too many terms. Use fewer terms or set include_children to false.', 'wpvdb' ) );
 			}
 		}
 
-		return $clean;
+		return true;
 	}
 
 	/**
@@ -848,7 +900,7 @@ class Search {
 			return self::invalid_filters( sprintf( __( 'date_query accepts at most %d levels of nesting.', 'wpvdb' ), (int) $limits['max_depth'] ) );
 		}
 
-		$clean    = array();
+		$clean    = array( 'relation' => 'AND' );
 		$children = 0;
 
 		foreach ( $node as $key => $child ) {
@@ -896,7 +948,7 @@ class Search {
 	 *
 	 * Core's WP_Tax_Query joins term_relationships once per clause, which
 	 * multiplies rows across AND-ed clauses even inside a subquery. Each clause
-	 * is compiled here to its own correlated count on `e.doc_id` instead.
+	 * is compiled here to its own correlated subquery on `e.doc_id` instead.
 	 *
 	 * @param array $tax_query Group of clauses, or a single clause.
 	 * @return string SQL fragment safe to pass through prepare(), or '' when nothing applies.
@@ -928,7 +980,8 @@ class Search {
 	 */
 	private static function tax_group_sql( array $group, $depth ) {
 		if ( $depth > 10 ) {
-			return '';
+			// Match nothing instead of silently dropping the condition.
+			return '0 = 1';
 		}
 
 		$relation = ( isset( $group['relation'] ) && is_string( $group['relation'] ) && 'OR' === strtoupper( $group['relation'] ) ) ? 'OR' : 'AND';
@@ -939,7 +992,12 @@ class Search {
 				continue;
 			}
 
-			$sql = self::is_tax_clause( $child ) ? self::tax_clause_sql( $child ) : self::tax_group_sql( $child, $depth + 1 );
+			if ( array() === $child ) {
+				// Core reads an empty clause as one that matches nothing.
+				$sql = '0 = 1';
+			} else {
+				$sql = self::is_tax_clause( $child ) ? self::tax_clause_sql( $child ) : self::tax_group_sql( $child, $depth + 1 );
+			}
 
 			if ( '' !== $sql ) {
 				$parts[] = $sql;
@@ -950,7 +1008,12 @@ class Search {
 	}
 
 	/**
-	 * Compile one taxonomy clause to a correlated count on `e.doc_id`.
+	 * Compile one taxonomy clause to a correlated subquery on `e.doc_id`.
+	 *
+	 * The subquery is a scalar one that stops at the first matching row, or a
+	 * count for operator AND. MariaDB runs those once per row. It rewrites
+	 * EXISTS and IN subqueries into joins, which brings the row multiplication
+	 * back.
 	 *
 	 * Mirrors the outcomes of WP_Tax_Query: an unknown taxonomy or missing
 	 * terms for IN match nothing, and NOT IN or AND without terms add no
@@ -971,13 +1034,13 @@ class Search {
 				return '0 = 1';
 			}
 
-			$count = $wpdb->prepare(
+			$first = $wpdb->prepare(
 				// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table names cannot be placeholders.
-				"( SELECT COUNT(1) FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = %s AND tr.object_id = e.doc_id )",
+				"( SELECT 1 FROM {$wpdb->term_relationships} tr INNER JOIN {$wpdb->term_taxonomy} tt ON tt.term_taxonomy_id = tr.term_taxonomy_id WHERE tt.taxonomy = %s AND tr.object_id = e.doc_id LIMIT 1 )",
 				$taxonomy
 			);
 
-			return self::sql_fragment( $count ) . ( 'EXISTS' === $operator ? ' > 0' : ' = 0' );
+			return self::sql_fragment( $first ) . ( 'EXISTS' === $operator ? ' IS NOT NULL' : ' IS NULL' );
 		}
 
 		$term_ids = self::resolve_tax_term_ids( $clause );
@@ -990,17 +1053,13 @@ class Search {
 			return 'IN' === $operator ? '0 = 1' : '';
 		}
 
-		$count = "( SELECT COUNT(1) FROM {$wpdb->term_relationships} WHERE object_id = e.doc_id AND term_taxonomy_id IN (" . implode( ',', $term_ids ) . ') )';
-
-		if ( 'NOT IN' === $operator ) {
-			return $count . ' = 0';
-		}
+		$matches = "FROM {$wpdb->term_relationships} WHERE object_id = e.doc_id AND term_taxonomy_id IN (" . implode( ',', $term_ids ) . ')';
 
 		if ( 'AND' === $operator ) {
-			return $count . ' = ' . count( $term_ids );
+			return "( SELECT COUNT(1) {$matches} ) = " . count( $term_ids );
 		}
 
-		return $count . ' > 0';
+		return "( SELECT 1 {$matches} LIMIT 1 )" . ( 'NOT IN' === $operator ? ' IS NULL' : ' IS NOT NULL' );
 	}
 
 	/**
@@ -1011,9 +1070,10 @@ class Search {
 	 * otherwise.
 	 *
 	 * @param array $clause Taxonomy clause.
+	 * @param int   $limit  Optional. Stop with a `wpvdb_too_many_terms` error once child terms take the list past this many. 0 for no limit.
 	 * @return int[]|\WP_Error Term taxonomy IDs, or an error when the clause can't match anything.
 	 */
-	private static function resolve_tax_term_ids( array $clause ) {
+	private static function resolve_tax_term_ids( array $clause, $limit = 0 ) {
 		$taxonomy = isset( $clause['taxonomy'] ) && is_string( $clause['taxonomy'] ) ? $clause['taxonomy'] : '';
 
 		if ( '' === $taxonomy || ! taxonomy_exists( $taxonomy ) || ! class_exists( '\WP_Tax_Query' ) ) {
@@ -1050,6 +1110,11 @@ class Search {
 			foreach ( (array) $query['terms'] as $term ) {
 				$with_children   = array_merge( $with_children, (array) get_term_children( $term, $taxonomy ) );
 				$with_children[] = $term;
+
+				// Checked before the lookup below loads every one of these terms.
+				if ( $limit > 0 && count( array_unique( $with_children ) ) > $limit ) {
+					return new \WP_Error( 'wpvdb_too_many_terms', 'Too many terms.' );
+				}
 			}
 			$query['terms'] = $with_children;
 		}
