@@ -14,6 +14,36 @@ defined( 'ABSPATH' ) || exit;
  */
 class Plugin {
 	/**
+	 * Hook of the recurring queue-runner actions older versions scheduled.
+	 */
+	const LEGACY_RUNNER_HOOK = 'action_scheduler_run_queue';
+
+	/**
+	 * Action Scheduler group those actions were scheduled in.
+	 */
+	const LEGACY_RUNNER_GROUP = 'action-scheduler';
+
+	/**
+	 * Option that tracks the legacy queue-runner cleanup: the time of the
+	 * first clean check, then 'done' once a later check confirms it.
+	 */
+	const LEGACY_RUNNER_CLEANED_OPTION = 'wpvdb_legacy_queue_runner_cleaned';
+
+	/**
+	 * Seconds a clean result has to hold before the cleanup stops for good.
+	 *
+	 * A runner that is finishing an action can schedule its next occurrence
+	 * just after a check found nothing, so a single clean check isn't proof.
+	 */
+	const LEGACY_RUNNER_CONFIRM_DELAY = 600;
+
+	/**
+	 * Microseconds between checks while deactivation waits for a running
+	 * legacy action to finish.
+	 */
+	const LEGACY_RUNNER_POLL_INTERVAL = 250000;
+
+	/**
 	 * Plugin instance
 	 *
 	 * @var Plugin
@@ -140,8 +170,8 @@ class Plugin {
 			add_action( 'wpvdb_run_queue_now', array( $this, 'run_queue_immediately' ) );
 			add_action( Embedding_Enqueuer::AS_HOOK, array( Embedding_Enqueuer::class, 'process_page' ), 10, 1 );
 
-			// Add more frequent runner for Action Scheduler.
-			add_action( 'init', array( $this, 'maybe_run_action_scheduler' ) );
+			// Action Scheduler is initialized by then.
+			add_action( 'init', array( $this, 'maybe_unschedule_legacy_queue_runner' ), 20 );
 		}
 	}
 
@@ -317,18 +347,75 @@ class Plugin {
 	}
 
 	/**
-	 * Run Action Scheduler more frequently in the admin
-	 * This helps ensure queued jobs run even without proper WP-Cron in development
+	 * Cancel the recurring queue-runner actions older versions scheduled.
+	 *
+	 * Earlier releases scheduled an every-minute `action_scheduler_run_queue`
+	 * action in the `action-scheduler` group. Action Scheduler already
+	 * dispatches its own queue runner on admin requests and through WP-Cron,
+	 * so nothing replaces them.
+	 *
+	 * Action Scheduler runs its queue from a WP-Cron event of the same name,
+	 * not from an Action Scheduler action, so cancelling the actions leaves its
+	 * runner untouched.
+	 *
+	 * @param int $max_actions Upper bound on actions cancelled in this call.
+	 * @param int $cancelled   Set to the number of actions this call cancelled.
+	 * @return bool True when none are left, pending or running.
 	 */
-	public function maybe_run_action_scheduler() {
-		if ( is_admin() && function_exists( 'as_has_scheduled_action' ) && ! wp_doing_ajax() ) {
-			// Check if we have any pending wpvdb actions.
-			if ( as_has_scheduled_action( 'wpvdb_process_embedding', null, 'wpvdb' ) ) {
-				// Make sure scheduler runs.
-				if ( function_exists( 'as_schedule_cron_action' ) ) {
-					as_schedule_cron_action( time(), '* * * * *', 'action_scheduler_run_queue', array(), 'action-scheduler' );
-				}
+	public function unschedule_legacy_queue_runner( $max_actions = 500, &$cancelled = 0 ) {
+		$cancelled = 0;
+
+		if ( ! function_exists( 'as_unschedule_action' ) || ! function_exists( 'as_has_scheduled_action' ) ) {
+			return true;
+		}
+
+		while ( $cancelled < $max_actions && as_unschedule_action( self::LEGACY_RUNNER_HOOK, array(), self::LEGACY_RUNNER_GROUP ) ) {
+			++$cancelled;
+		}
+
+		// A running instance schedules its next occurrence when it finishes,
+		// so keep checking until nothing is pending or running.
+		return ! as_has_scheduled_action( self::LEGACY_RUNNER_HOOK, null, self::LEGACY_RUNNER_GROUP );
+	}
+
+	/**
+	 * Clean up legacy queue-runner actions until none are left.
+	 *
+	 * Runs on admin and cron requests (front-end visitors never pay for it),
+	 * whatever the stored plugin version. It stops for good once two checks at
+	 * least LEGACY_RUNNER_CONFIRM_DELAY apart both cancelled nothing and found
+	 * nothing pending or running.
+	 *
+	 * @return void
+	 */
+	public function maybe_unschedule_legacy_queue_runner() {
+		$state = get_option( self::LEGACY_RUNNER_CLEANED_OPTION );
+
+		if ( 'done' === $state ) {
+			return;
+		}
+
+		if ( ! is_admin() && ! wp_doing_cron() ) {
+			return;
+		}
+
+		$cancelled = 0;
+		$is_clean  = $this->unschedule_legacy_queue_runner( 500, $cancelled );
+
+		if ( ! $is_clean || $cancelled > 0 ) {
+			// Start the confirmation over.
+			if ( $state ) {
+				update_option( self::LEGACY_RUNNER_CLEANED_OPTION, 0 );
 			}
+			return;
+		}
+
+		$first_clean = is_numeric( $state ) ? (int) $state : 0;
+
+		if ( $first_clean <= 0 ) {
+			update_option( self::LEGACY_RUNNER_CLEANED_OPTION, time() );
+		} elseif ( time() - $first_clean >= self::LEGACY_RUNNER_CONFIRM_DELAY ) {
+			update_option( self::LEGACY_RUNNER_CLEANED_OPTION, 'done' );
 		}
 	}
 
@@ -361,7 +448,20 @@ class Plugin {
 	 * Plugin deactivation routine
 	 */
 	public function deactivate() {
-		// Deactivation logic if needed (e.g., remove scheduled events).
+		// Nothing cleans up after deactivation, so keep going until none are
+		// left or the time budget runs out.
+		$deadline = time() + 20;
+
+		do {
+			$cancelled = 0;
+			$is_clean  = $this->unschedule_legacy_queue_runner( 1000, $cancelled );
+
+			if ( ! $is_clean && 0 === $cancelled ) {
+				// One is running, and it schedules its next occurrence when it
+				// finishes. Wait for that so the new one gets cancelled too.
+				usleep( self::LEGACY_RUNNER_POLL_INTERVAL );
+			}
+		} while ( ! $is_clean && time() < $deadline );
 	}
 
 	/**
