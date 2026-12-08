@@ -192,14 +192,18 @@ if ( ! function_exists( 'delete_post_meta' ) ) {
 
 if ( ! function_exists( 'get_transient' ) ) {
     function get_transient( $transient ) {
-        // Mock implementation - always return false (not found)
-        return false;
+        // Tests can seed transients through this global; nothing is stored by default.
+        return isset( $GLOBALS['wpvdb_test_transients'][ $transient ] ) ? $GLOBALS['wpvdb_test_transients'][ $transient ] : false;
     }
 }
 
 if ( ! function_exists( 'set_transient' ) ) {
     function set_transient( $transient, $value, $expiration = 0 ) {
-        // Mock implementation - always return true
+        // Stored only when a test opts in by making this global an array.
+        if ( isset( $GLOBALS['wpvdb_test_transients'] ) && is_array( $GLOBALS['wpvdb_test_transients'] ) ) {
+            $GLOBALS['wpvdb_test_transients'][ $transient ]     = $value;
+            $GLOBALS['wpvdb_test_transient_ttls'][ $transient ] = $expiration;
+        }
         return true;
     }
 }
@@ -496,8 +500,10 @@ if ( ! class_exists( 'WP_Error' ) ) {
 }
 
 if ( ! function_exists( 'current_user_can' ) ) {
-    function current_user_can( $capability ) {
-        return false;
+    function current_user_can( $capability, ...$args ) {
+        // Tests grant capabilities through this global; none are granted by default.
+        $caps = isset( $GLOBALS['wpvdb_test_user_caps'] ) ? (array) $GLOBALS['wpvdb_test_user_caps'] : array();
+        return in_array( $capability, $caps, true );
     }
 }
 

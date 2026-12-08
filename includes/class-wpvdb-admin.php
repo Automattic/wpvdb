@@ -1779,8 +1779,14 @@ class Admin {
 							$('#wpvdb-reembed-post').prop('disabled', false);
 						}
 					},
-					error: function() {
-						statusDiv.html('<p class="wpvdb-error"><?php esc_html_e( 'An unexpected error occurred. Please try again.', 'wpvdb' ); ?></p>');
+					error: function(xhr) {
+						// Error statuses (such as 429 when rate limited) come with a message.
+						var message = xhr && xhr.responseJSON && xhr.responseJSON.data && xhr.responseJSON.data.message;
+						if (message) {
+							statusDiv.empty().append($('<p class="wpvdb-error"></p>').text(message));
+						} else {
+							statusDiv.html('<p class="wpvdb-error"><?php esc_html_e( 'An unexpected error occurred. Please try again.', 'wpvdb' ); ?></p>');
+						}
 						// Re-enable button
 						$('#wpvdb-reembed-post').prop('disabled', false);
 					}
@@ -1927,6 +1933,17 @@ class Admin {
 			wp_send_json_error( array( 'message' => __( 'Post not found', 'wpvdb' ) ) );
 		}
 
+		// Re-embedding acts on one post, so check edit rights on it.
+		if ( ! current_user_can( 'edit_post', $post_id ) ) {
+			wp_send_json_error( array( 'message' => __( 'Permission denied', 'wpvdb' ) ) );
+		}
+
+		// Each call queues a provider request, like the REST re-embed route.
+		$rate_check = Security::check_rate_limit( 'reembed' );
+		if ( is_wp_error( $rate_check ) ) {
+			wp_send_json_error( array( 'message' => $rate_check->get_error_message() ), 429 );
+		}
+
 		// Queue for re-embedding.
 		$queue = new WPVDB_Queue();
 		$queue->push_to_queue( WPVDB_Queue::build_item( $post_id ) );
@@ -2032,8 +2049,8 @@ class Admin {
 			wp_send_json_error( array( 'message' => __( 'Security check failed', 'wpvdb' ) ) );
 		}
 
-		// Check if user has permission.
-		if ( ! current_user_can( 'edit_posts' ) ) {
+		// Same capability as the Embeddings screen that calls it.
+		if ( ! current_user_can( 'manage_options' ) ) {
 			wp_send_json_error( array( 'message' => __( 'You do not have permission to perform this action', 'wpvdb' ) ) );
 		}
 
@@ -2178,6 +2195,11 @@ class Admin {
 	 * Display admin notices for action results
 	 */
 	public function admin_notices() {
+		// Operator diagnostics: only for users who manage the plugin.
+		if ( ! current_user_can( 'manage_options' ) ) {
+			return;
+		}
+
 		// Surface embedding failures captured during background processing so they are never lost silently.
 		$embedding_failures = get_transient( 'wpvdb_embedding_failures' );
 		if ( is_array( $embedding_failures ) && ! empty( $embedding_failures ) ) {
