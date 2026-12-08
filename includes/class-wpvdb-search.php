@@ -535,21 +535,253 @@ class Search {
 		}
 
 		if ( ! empty( $filters['tax_query'] ) && class_exists( '\WP_Tax_Query' ) ) {
+			// Run the taxonomy filter as a semi-join on the post ID, so its cost
+			// follows matching posts rather than chunk rows.
 			$tax_query = new \WP_Tax_Query( $filters['tax_query'] );
-			$tax_sql   = $tax_query->get_sql( 'e', 'doc_id' );
-
-			if ( ! empty( $tax_sql['join'] ) ) {
-				$clauses['join'] .= $tax_sql['join'];
-			}
-
-			$fragment = self::sql_fragment( $tax_sql['where'] );
+			$tax_sql   = $tax_query->get_sql( $wpdb->posts, 'ID' );
+			$fragment  = self::sql_fragment( $tax_sql['where'] );
 
 			if ( '' !== $fragment ) {
-				$clauses['where'][] = $fragment;
+				$clauses['where'][] = "e.doc_id IN ( SELECT {$wpdb->posts}.ID FROM {$wpdb->posts} " . self::sql_fragment( $tax_sql['join'] ) . " WHERE {$fragment} )";
 			}
 		}
 
 		return apply_filters( 'wpvdb_search_clauses', $clauses, $args );
+	}
+
+	/**
+	 * Validate filters that come from an untrusted caller, such as a REST request.
+	 *
+	 * Filters become SQL, so request input is held to a fixed schema with small
+	 * limits before any query runs: known keys only, bounded lists, a bounded
+	 * number and nesting of taxonomy and date clauses, a fixed set of keys per
+	 * clause (no caller-chosen `column`), and only taxonomies that are publicly
+	 * viewable. Limits can be changed with the `wpvdb_search_filter_limits`
+	 * filter.
+	 *
+	 * @param mixed $filters Raw filters from the request.
+	 * @return array|\WP_Error The filters when valid, or a 400 error.
+	 */
+	public static function validate_request_filters( $filters ) {
+		if ( empty( $filters ) ) {
+			return array();
+		}
+
+		if ( ! is_array( $filters ) ) {
+			return self::invalid_filters( __( 'Filters must be an object.', 'wpvdb' ) );
+		}
+
+		$limits = wp_parse_args(
+			(array) apply_filters( 'wpvdb_search_filter_limits', array() ),
+			array(
+				'max_list_items'   => 100,
+				'max_tax_clauses'  => 5,
+				'max_tax_terms'    => 20,
+				'max_date_clauses' => 4,
+				'max_depth'        => 2,
+			)
+		);
+
+		$list_keys = array( 'post_type', 'post_status', 'doc_type', 'author', 'author__in', 'author__not_in', 'post__in', 'post__not_in' );
+
+		foreach ( $filters as $key => $value ) {
+			if ( in_array( $key, $list_keys, true ) ) {
+				$values = is_array( $value ) ? $value : array( $value );
+
+				if ( count( $values ) > (int) $limits['max_list_items'] ) {
+					/* translators: 1: filter name, 2: maximum number of values. */
+					return self::invalid_filters( sprintf( __( 'The %1$s filter accepts at most %2$d values.', 'wpvdb' ), $key, (int) $limits['max_list_items'] ) );
+				}
+
+				foreach ( $values as $item ) {
+					if ( ! is_scalar( $item ) && null !== $item ) {
+						/* translators: %s: filter name. */
+						return self::invalid_filters( sprintf( __( 'The %s filter accepts only scalar values.', 'wpvdb' ), $key ) );
+					}
+				}
+				continue;
+			}
+
+			if ( 'tax_query' === $key || 'date_query' === $key ) {
+				if ( ! is_array( $value ) ) {
+					/* translators: %s: filter name. */
+					return self::invalid_filters( sprintf( __( 'The %s filter must be an array.', 'wpvdb' ), $key ) );
+				}
+
+				$clause_count = 0;
+				$error        = 'tax_query' === $key
+					? self::validate_tax_node( $value, 1, $clause_count, $limits )
+					: self::validate_date_node( $value, 1, $clause_count, $limits );
+
+				if ( is_wp_error( $error ) ) {
+					return $error;
+				}
+				continue;
+			}
+
+			/* translators: %s: filter name. */
+			return self::invalid_filters( sprintf( __( 'Unknown filter: %s.', 'wpvdb' ), sanitize_key( (string) $key ) ) );
+		}
+
+		return $filters;
+	}
+
+	/**
+	 * Validate one level of a tax_query (a clause or a group of clauses).
+	 *
+	 * @param array $node         Clause or group.
+	 * @param int   $depth        Nesting depth of this node, 1 for the top level.
+	 * @param int   $clause_count Running count of clauses, updated in place.
+	 * @param array $limits       Limits from validate_request_filters().
+	 * @return true|\WP_Error
+	 */
+	private static function validate_tax_node( array $node, $depth, &$clause_count, array $limits ) {
+		if ( array_key_exists( 'taxonomy', $node ) ) {
+			++$clause_count;
+
+			if ( $clause_count > (int) $limits['max_tax_clauses'] ) {
+				/* translators: %d: maximum number of clauses. */
+				return self::invalid_filters( sprintf( __( 'tax_query accepts at most %d clauses.', 'wpvdb' ), (int) $limits['max_tax_clauses'] ) );
+			}
+
+			$allowed_keys = array( 'taxonomy', 'terms', 'field', 'operator', 'include_children' );
+			if ( array_diff( array_keys( $node ), $allowed_keys ) ) {
+				return self::invalid_filters( __( 'tax_query clauses accept only taxonomy, terms, field, operator and include_children.', 'wpvdb' ) );
+			}
+
+			$taxonomy = is_string( $node['taxonomy'] ) ? $node['taxonomy'] : '';
+			$viewable = '' !== $taxonomy && taxonomy_exists( $taxonomy ) && is_taxonomy_viewable( $taxonomy );
+
+			/**
+			 * Filters whether a taxonomy may be used in search filters from a request.
+			 *
+			 * @param bool   $viewable Whether the taxonomy exists and is publicly viewable.
+			 * @param string $taxonomy Taxonomy name.
+			 */
+			if ( ! apply_filters( 'wpvdb_search_filter_taxonomy_allowed', $viewable, $taxonomy ) ) {
+				return self::invalid_filters( __( 'tax_query uses a taxonomy that is not available.', 'wpvdb' ) );
+			}
+
+			// Core splits a string of IDs on commas and spaces, so count it the same way.
+			$terms = array();
+			if ( isset( $node['terms'] ) ) {
+				$terms = is_array( $node['terms'] ) ? $node['terms'] : preg_split( '/[\s,]+/', (string) $node['terms'], -1, PREG_SPLIT_NO_EMPTY );
+			}
+			if ( count( $terms ) > (int) $limits['max_tax_terms'] ) {
+				/* translators: %d: maximum number of terms. */
+				return self::invalid_filters( sprintf( __( 'tax_query clauses accept at most %d terms.', 'wpvdb' ), (int) $limits['max_tax_terms'] ) );
+			}
+
+			foreach ( $terms as $term ) {
+				if ( ! is_scalar( $term ) ) {
+					return self::invalid_filters( __( 'tax_query terms must be scalar values.', 'wpvdb' ) );
+				}
+			}
+
+			// term_taxonomy_id is not accepted: core uses those IDs without
+			// checking which taxonomy they belong to, which would get around the
+			// viewable-taxonomy check above.
+			if ( isset( $node['field'] ) && ! in_array( $node['field'], array( 'term_id', 'name', 'slug' ), true ) ) {
+				return self::invalid_filters( __( 'tax_query field must be term_id, name or slug.', 'wpvdb' ) );
+			}
+
+			if ( isset( $node['operator'] ) && ! in_array( strtoupper( (string) $node['operator'] ), array( 'IN', 'NOT IN', 'AND', 'EXISTS', 'NOT EXISTS' ), true ) ) {
+				return self::invalid_filters( __( 'tax_query operator must be IN, NOT IN, AND, EXISTS or NOT EXISTS.', 'wpvdb' ) );
+			}
+
+			return true;
+		}
+
+		return self::validate_group( $node, $depth, $clause_count, $limits, 'validate_tax_node', 'tax_query' );
+	}
+
+	/**
+	 * Validate one level of a date_query (a clause or a group of clauses).
+	 *
+	 * @param array $node         Clause or group.
+	 * @param int   $depth        Nesting depth of this node, 1 for the top level.
+	 * @param int   $clause_count Running count of clauses, updated in place.
+	 * @param array $limits       Limits from validate_request_filters().
+	 * @return true|\WP_Error
+	 */
+	private static function validate_date_node( array $node, $depth, &$clause_count, array $limits ) {
+		$clause_keys = array( 'after', 'before', 'year', 'month', 'monthnum', 'week', 'w', 'day', 'dayofyear', 'dayofweek', 'dayofweek_iso', 'hour', 'minute', 'second', 'compare', 'inclusive' );
+
+		if ( array_intersect( array_keys( $node ), array_merge( $clause_keys, array( 'column' ) ) ) ) {
+			++$clause_count;
+
+			if ( $clause_count > (int) $limits['max_date_clauses'] ) {
+				/* translators: %d: maximum number of clauses. */
+				return self::invalid_filters( sprintf( __( 'date_query accepts at most %d clauses.', 'wpvdb' ), (int) $limits['max_date_clauses'] ) );
+			}
+
+			if ( array_diff( array_keys( $node ), $clause_keys ) ) {
+				return self::invalid_filters( __( 'date_query clauses accept only date parts, after, before, compare and inclusive.', 'wpvdb' ) );
+			}
+
+			foreach ( $node as $part => $value ) {
+				$is_bound = in_array( $part, array( 'after', 'before' ), true );
+				$valid    = is_scalar( $value ) || ( $is_bound && is_array( $value ) && count( $value ) <= 6 && count( array_filter( $value, 'is_scalar' ) ) === count( $value ) );
+
+				if ( ! $valid ) {
+					return self::invalid_filters( __( 'date_query values must be scalars, or date parts for after and before.', 'wpvdb' ) );
+				}
+			}
+
+			return true;
+		}
+
+		return self::validate_group( $node, $depth, $clause_count, $limits, 'validate_date_node', 'date_query' );
+	}
+
+	/**
+	 * Validate a group of clauses: a relation plus numerically indexed children.
+	 *
+	 * @param array  $node         Group.
+	 * @param int    $depth        Nesting depth of this group.
+	 * @param int    $clause_count Running count of clauses, updated in place.
+	 * @param array  $limits       Limits from validate_request_filters().
+	 * @param string $validator    Method that validates each child.
+	 * @param string $name         Filter name for messages.
+	 * @return true|\WP_Error
+	 */
+	private static function validate_group( array $node, $depth, &$clause_count, array $limits, $validator, $name ) {
+		if ( $depth > (int) $limits['max_depth'] ) {
+			/* translators: 1: filter name, 2: maximum nesting depth. */
+			return self::invalid_filters( sprintf( __( '%1$s accepts at most %2$d levels of nesting.', 'wpvdb' ), $name, (int) $limits['max_depth'] ) );
+		}
+
+		foreach ( $node as $key => $child ) {
+			if ( 'relation' === $key ) {
+				if ( ! in_array( strtoupper( (string) $child ), array( 'AND', 'OR' ), true ) ) {
+					/* translators: %s: filter name. */
+					return self::invalid_filters( sprintf( __( '%s relation must be AND or OR.', 'wpvdb' ), $name ) );
+				}
+				continue;
+			}
+
+			if ( ! is_int( $key ) || ! is_array( $child ) ) {
+				/* translators: %s: filter name. */
+				return self::invalid_filters( sprintf( __( '%s must be a list of clauses.', 'wpvdb' ), $name ) );
+			}
+
+			$result = self::$validator( $child, $depth + 1, $clause_count, $limits );
+			if ( is_wp_error( $result ) ) {
+				return $result;
+			}
+		}
+
+		return true;
+	}
+
+	/**
+	 * Build the error returned for filters that fail validation.
+	 *
+	 * @param string $message Reason, written by the plugin.
+	 * @return \WP_Error
+	 */
+	private static function invalid_filters( $message ) {
+		return new \WP_Error( 'wpvdb_invalid_filters', $message, array( 'status' => 400 ) );
 	}
 
 	/**
