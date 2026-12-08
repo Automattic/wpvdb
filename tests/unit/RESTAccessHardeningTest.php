@@ -322,6 +322,31 @@ namespace WPVDB\Tests\Unit {
 			}
 		}
 
+		public function test_short_key_repeated_by_the_provider_is_removed_as_a_whole_word() {
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 401 ),
+				'body'     => wp_json_encode( array( 'error' => 'Unknown key "x". Context length exceeded: max 8192 tokens.' ) ),
+			);
+
+			$error  = \WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://provider.example.test/v1/', 'x' );
+			$detail = \WPVDB\Core::get_error_detail( $error );
+
+			$this->assertStringNotContainsString( '"x\\"', $detail );
+			$this->assertStringContainsString( '[redacted]', $detail );
+			$this->assertStringContainsString( 'Context length exceeded: max 8192 tokens', $detail, 'A one-letter key must not shred the rest of the detail.' );
+		}
+
+		public function test_key_saved_with_surrounding_whitespace_is_removed() {
+			$GLOBALS['wpvdb_test_http_response'] = array(
+				'response' => array( 'code' => 401 ),
+				'body'     => wp_json_encode( array( 'error' => 'Incorrect API key provided: pa-site-key-123.' ) ),
+			);
+
+			$error = \WPVDB\Core::get_embedding( 'example text', 'voyage-4-lite', 'https://provider.example.test/v1/', " pa-site-key-123\n" );
+
+			$this->assertStringNotContainsString( 'pa-site-key-123', \WPVDB\Core::get_error_detail( $error ) );
+		}
+
 		public function test_transport_error_does_not_name_the_endpoint_host() {
 			$GLOBALS['wpvdb_test_http_response'] = new \WP_Error( 'http_request_failed', 'cURL error 6: Could not resolve host: internal.example.test' );
 

@@ -575,8 +575,20 @@ class Core {
 
 		// A provider can repeat the key it was sent in its answer. Keep it out
 		// of the log and the admin notice.
-		if ( is_string( $api_key ) && strlen( $api_key ) >= 8 ) {
-			$detail = str_replace( array( $api_key, trim( (string) wp_json_encode( $api_key ), '"' ) ), '[redacted]', $detail );
+		$key = is_string( $api_key ) ? trim( $api_key ) : '';
+
+		if ( '' !== $key ) {
+			$forms = array_unique( array( $key, trim( (string) wp_json_encode( $key ), '"' ) ) );
+
+			if ( strlen( $key ) >= 8 ) {
+				$detail = str_replace( $forms, '[redacted]', $detail );
+			} else {
+				// A short key is removed as a whole word only, so a placeholder
+				// key such as "x" on a local endpoint doesn't shred the text.
+				foreach ( $forms as $form ) {
+					$detail = (string) preg_replace( '/(?<![A-Za-z0-9])' . preg_quote( $form, '/' ) . '(?![A-Za-z0-9])/', '[redacted]', $detail );
+				}
+			}
 		}
 
 		$detail = function_exists( 'mb_substr' ) ? mb_substr( $detail, 0, 1000 ) : substr( $detail, 0, 1000 );
