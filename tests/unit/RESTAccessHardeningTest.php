@@ -52,6 +52,12 @@ namespace {
 		}
 	}
 
+	if ( ! function_exists( 'register_rest_route' ) ) {
+		function register_rest_route( $route_namespace, $route, $args = array(), $override = false ) {
+			return true;
+		}
+	}
+
 	if ( ! function_exists( 'rest_authorization_required_code' ) ) {
 		function rest_authorization_required_code() {
 			return is_user_logged_in() ? 403 : 401;
@@ -94,9 +100,17 @@ namespace WPVDB\Tests\Unit {
 		protected function tearDown(): void {
 			global $_wp_options;
 			$_wp_options = array();
-			unset( $GLOBALS['wpvdb_test_user_caps'] );
+			unset( $GLOBALS['wpvdb_test_user_caps'], $GLOBALS['wpvdb_test_transients'], $GLOBALS['wpvdb_test_transient_ttls'] );
 			$_SERVER = $this->original_server;
 			parent::tearDown();
+		}
+
+		private function rate_limit_identifier() {
+			$method = new \ReflectionMethod( Security::class, 'get_rate_limit_identifier' );
+			if ( PHP_VERSION_ID < 80100 ) {
+				$method->setAccessible( true );
+			}
+			return $method->invoke( null );
 		}
 
 		private function client_ip() {
@@ -174,6 +188,64 @@ namespace WPVDB\Tests\Unit {
 			$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.7, 203.0.113.44, 10.9.9.9';
 
 			$this->assertSame( '203.0.113.44', $this->client_ip(), 'The left-most entry is client-written and must not be the key.' );
+		}
+
+		public function test_ipv6_addresses_in_one_64_share_a_rate_limit_bucket() {
+			$_SERVER['REMOTE_ADDR'] = '2001:db8:1:2:aaaa:bbbb:cccc:dddd';
+			$first                  = $this->rate_limit_identifier();
+			$_SERVER['REMOTE_ADDR'] = '2001:db8:1:2::1';
+			$same_network           = $this->rate_limit_identifier();
+			$_SERVER['REMOTE_ADDR'] = '2001:db8:1:3::1';
+			$other_network          = $this->rate_limit_identifier();
+
+			$this->assertSame( $first, $same_network );
+			$this->assertNotSame( $first, $other_network );
+		}
+
+		public function test_ipv4_mapped_address_shares_the_ipv4_bucket() {
+			$_SERVER['REMOTE_ADDR'] = '::ffff:203.0.113.10';
+			$mapped                 = $this->rate_limit_identifier();
+			$_SERVER['REMOTE_ADDR'] = '203.0.113.10';
+
+			$this->assertSame( $this->rate_limit_identifier(), $mapped );
+		}
+
+		public function test_rate_limit_window_is_not_extended_by_later_requests() {
+			$_SERVER['REMOTE_ADDR']           = '203.0.113.10';
+			$key                              = Security::RATE_LIMIT_PREFIX . 'query_' . $this->rate_limit_identifier();
+			$started                          = time() - 40;
+			$GLOBALS['wpvdb_test_transients'] = array(
+				$key => array(
+					'count' => 5,
+					'start' => $started,
+				),
+			);
+
+			$this->assertTrue( Security::check_rate_limit( 'query' ) );
+
+			$this->assertSame( 6, $GLOBALS['wpvdb_test_transients'][ $key ]['count'] );
+			$this->assertSame( $started, $GLOBALS['wpvdb_test_transients'][ $key ]['start'] );
+			$this->assertLessThanOrEqual( 20, $GLOBALS['wpvdb_test_transient_ttls'][ $key ], 'The counter must expire when the original minute ends.' );
+		}
+
+		public function test_rate_limit_window_restarts_after_a_minute() {
+			$_SERVER['REMOTE_ADDR']           = '203.0.113.10';
+			$key                              = Security::RATE_LIMIT_PREFIX . 'query_' . $this->rate_limit_identifier();
+			$GLOBALS['wpvdb_test_transients'] = array(
+				$key => array(
+					'count' => 120,
+					'start' => time() - 61,
+				),
+			);
+
+			$this->assertTrue( Security::check_rate_limit( 'query' ) );
+			$this->assertSame( 1, $GLOBALS['wpvdb_test_transients'][ $key ]['count'] );
+		}
+
+		public function test_route_registration_attaches_the_error_redaction() {
+			REST::register_routes();
+
+			$this->assertNotFalse( has_filter( 'rest_request_after_callbacks', array( REST::class, 'redact_error_response' ) ) );
 		}
 
 		public function test_provider_error_detail_is_redacted_for_non_admins() {

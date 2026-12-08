@@ -56,16 +56,24 @@ class Security {
 		$identifier = self::get_rate_limit_identifier();
 		$cache_key  = self::RATE_LIMIT_PREFIX . $endpoint . '_' . $identifier;
 
-		// Get current count.
-		$current_count = get_transient( $cache_key );
+		// The window is fixed: it starts with the first request and ends a
+		// minute later, however many requests arrive in between.
+		$window = get_transient( $cache_key );
+		$now    = time();
 
-		if ( false === $current_count ) {
-			// First request in this minute.
-			set_transient( $cache_key, 1, MINUTE_IN_SECONDS );
+		if ( ! is_array( $window ) || ! isset( $window['count'], $window['start'] ) || $now - (int) $window['start'] >= MINUTE_IN_SECONDS ) {
+			set_transient(
+				$cache_key,
+				array(
+					'count' => 1,
+					'start' => $now,
+				),
+				MINUTE_IN_SECONDS
+			);
 			return true;
 		}
 
-		if ( $current_count >= $limit ) {
+		if ( (int) $window['count'] >= $limit ) {
 			return new \WP_Error(
 				'rate_limit_exceeded',
 				sprintf(
@@ -77,8 +85,9 @@ class Security {
 			);
 		}
 
-		// Increment counter.
-		set_transient( $cache_key, $current_count + 1, MINUTE_IN_SECONDS );
+		// Count the request without extending the window.
+		$window['count'] = (int) $window['count'] + 1;
+		set_transient( $cache_key, $window, max( 1, MINUTE_IN_SECONDS - ( $now - (int) $window['start'] ) ) );
 
 		return true;
 	}
@@ -97,8 +106,32 @@ class Security {
 
 		// Fall back to the peer address (hashed for privacy). A request with no
 		// usable peer address gets one shared bucket, which only limits more.
-		$ip = self::get_client_ip();
+		$ip = self::get_rate_limit_network( self::get_client_ip() );
 		return 'ip_' . hash( 'sha256', ( '' !== $ip ? $ip : 'unknown' ) . wp_salt( 'nonce' ) );
+	}
+
+	/**
+	 * Reduce a client address to the network that is counted as one caller.
+	 *
+	 * An IPv6 client usually has a whole /64 to pick source addresses from, so
+	 * the limit is kept per /64. IPv4-mapped IPv6 addresses count as the IPv4
+	 * address they wrap.
+	 *
+	 * @param string $ip Client IP address.
+	 * @return string
+	 */
+	private static function get_rate_limit_network( $ip ) {
+		$packed = '' !== $ip ? @inet_pton( $ip ) : false; // phpcs:ignore WordPress.PHP.NoSilencedErrors.Discouraged -- Invalid input falls through unchanged.
+
+		if ( false === $packed || 16 !== strlen( $packed ) ) {
+			return $ip;
+		}
+
+		if ( 0 === strpos( $packed, str_repeat( "\0", 10 ) . "\xff\xff" ) ) {
+			return (string) inet_ntop( substr( $packed, 12 ) );
+		}
+
+		return inet_ntop( substr( $packed, 0, 8 ) . str_repeat( "\0", 8 ) ) . '/64';
 	}
 
 	/**

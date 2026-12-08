@@ -199,9 +199,7 @@ class REST {
 	 * manage_options get the original error; everyone else gets a stable
 	 * generic error, and the detail goes to the log.
 	 *
-	 * Routes are matched by their handler rather than by path, because core
-	 * matches REST paths case-insensitively (`/WPVDB/v1/query` reaches the
-	 * same callback).
+	 * Routes are matched by their handler rather than by path.
 	 *
 	 * @param mixed            $response Response from the route callback.
 	 * @param array            $handler  Route handler.
