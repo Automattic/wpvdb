@@ -557,7 +557,11 @@ class REST {
 			)
 		);
 
-		$filters = ( isset( $data['filters'] ) && is_array( $data['filters'] ) ) ? $data['filters'] : array();
+		// Filters become SQL: hold them to a bounded schema before anything runs.
+		$filters = Search::validate_request_filters( isset( $data['filters'] ) ? $data['filters'] : array() );
+		if ( is_wp_error( $filters ) ) {
+			return $filters;
+		}
 
 		$has_vector_payload  = isset( $data['vector'] ) && is_array( $data['vector'] );
 		$has_provided_vector = $has_vector_payload && apply_filters( 'wpvdb_query_accept_vector_field', false, $request );
